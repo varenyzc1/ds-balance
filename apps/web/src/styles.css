@@ -259,12 +259,18 @@ b {
   width: 232px;
   background: var(--side);
   border-right: 1px solid #eef1f6;
-  padding: 22px 12px;
+  padding: 22px 15px;
   position: fixed;
   inset: 0 auto 0 0;
   display: flex;
   flex-direction: column;
+  overflow-y: auto;
   z-index: 30;
+}
+.sidebar > nav {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
 }
 .brand {
   display: flex;
@@ -322,7 +328,6 @@ b {
   gap: 10px;
   border-radius: 10px;
   padding: 9px 12px;
-  margin-bottom: 2px;
   color: #1f2329;
   font-size: 14px;
   font-weight: 500;
@@ -1369,8 +1374,6 @@ tbody tr:hover {
 @media (max-width: 1200px) {
   .sidebar {
     width: 215px;
-    padding-left: 15px;
-    padding-right: 15px;
   }
   .sidebar .brand {
     font-size: 15px;
