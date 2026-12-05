@@ -62,6 +62,57 @@ test('mobile admin pages fit 390px', async ({ page }) => {
   expect(errors).toEqual([]);
 });
 
+test('appearance follows the system and shares explicit choices between portal and admin', async ({
+  page,
+  context,
+}) => {
+  async function chooseTheme(tab: Page, option: string) {
+    await tab.getByRole('combobox', { name: '外观主题' }).selectOption({ label: option });
+  }
+
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await page.goto('/');
+  const root = page.locator('html');
+  await expect(root).toHaveAttribute('data-theme', 'dark');
+  await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(21, 21, 23)');
+  await expect(page.getByRole('combobox', { name: '外观主题' })).toHaveValue('system');
+
+  await chooseTheme(page, '亮色');
+  await expect(root).toHaveAttribute('data-theme', 'light');
+  await page.reload();
+  await expect(root).toHaveAttribute('data-theme', 'light');
+
+  const admin = await context.newPage();
+  await admin.emulateMedia({ colorScheme: 'dark' });
+  await login(admin, 'admin', 'DemoAdmin2026!');
+  await expect(admin.locator('html')).toHaveAttribute('data-theme', 'light');
+  await admin.getByRole('link', { name: '系统设置' }).click();
+  await chooseTheme(admin, '暗黑');
+  await expect(admin.locator('html')).toHaveAttribute('data-theme', 'dark');
+  await expect(root).toHaveAttribute('data-theme', 'dark');
+  await admin.emulateMedia({ colorScheme: 'light' });
+  await expect(admin.locator('html')).toHaveAttribute('data-theme', 'dark');
+
+  await chooseTheme(page, '跟随系统');
+  await expect(admin.locator('html')).toHaveAttribute('data-theme', 'light');
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect(root).toHaveAttribute('data-theme', 'light');
+  await page.emulateMedia({ colorScheme: 'dark' });
+  await expect(root).toHaveAttribute('data-theme', 'dark');
+
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.getByLabel('API Key', { exact: true }).fill('sk-demo-key-0-for-preview-only');
+  await page.getByRole('button', { name: '查询用量' }).click();
+  await expect(page.getByRole('heading', { name: '我的用量', level: 1 })).toBeVisible();
+  await expect(page.locator('.recharts-cartesian-grid-horizontal line').first()).toHaveCSS(
+    'stroke',
+    'rgb(59, 60, 64)',
+  );
+  await noOverflow(page);
+  await chooseTheme(page, '亮色');
+  await expect(root).toHaveAttribute('data-theme', 'light');
+});
+
 for (const [label, width, height] of [
   ['desktop', 1440, 1000],
   ['mobile', 390, 844],

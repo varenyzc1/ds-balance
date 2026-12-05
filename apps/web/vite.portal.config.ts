@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 // User portal: same components and API server as the admin app; separate entry, dev port and build output.
 export default defineConfig({
   root: fileURLToPath(new URL('./portal', import.meta.url)),
+  publicDir: fileURLToPath(new URL('./public', import.meta.url)),
   plugins: [react()],
   server: {
     port: 5174,

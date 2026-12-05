@@ -20,6 +20,7 @@ import type { SessionResponse, SetupStatus } from '@ds-balance/shared';
 import { api, ApiError, setSession } from './api';
 import { DashboardPage, KeysPage, AccountsPage, OwnersPage, NotificationsPage, SettingsPage } from './pages';
 import { AppContext, ErrorBox, Loading } from './ui';
+import { ThemePicker } from './theme';
 import { WhaleMark } from './widgets';
 import './styles.css';
 type Toast = {
@@ -131,6 +132,9 @@ function Auth({
           </button>
         </form>
         <p className="auth-foot">DeepSeek Balance · 让预算更透明</p>
+        <div className="auth-appearance">
+          <ThemePicker />
+        </div>
       </section>
     </main>
   );

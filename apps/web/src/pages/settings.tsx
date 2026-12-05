@@ -3,6 +3,7 @@ import { RefreshCw } from 'lucide-react';
 import type { AppSettings, AuditEntry } from '@ds-balance/shared';
 import { api, dateTime, number } from '../api';
 import { Empty, ErrorBox, Loading, useApp } from '../ui';
+import { ThemePicker } from '../theme';
 import { useResource, PageHeader, Retry, useMutation } from './common';
 export function SettingsPage() {
   const resource = useResource<AppSettings>('/admin/settings');
@@ -12,6 +13,15 @@ export function SettingsPage() {
   return (
     <>
       <PageHeader title="系统设置" subtitle="设置同步频率与通知、审计日志保留时间，查看团队操作记录。" />
+      <section className="panel settings-panel appearance-panel" aria-labelledby="appearance-heading">
+        <div className="panel-heading">
+          <div>
+            <h2 id="appearance-heading">外观</h2>
+            <p>主题偏好保存在当前浏览器，管理端和用户端共用。</p>
+          </div>
+          <ThemePicker />
+        </div>
+      </section>
       <Retry error={resource.error} reload={resource.reload} />
       {resource.data && (
         <section className="panel settings-panel">

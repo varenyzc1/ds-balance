@@ -299,19 +299,19 @@ export function DateRangePicker({
 
 export type CostGroup = 'model' | 'apiKey';
 const PALETTE = [
-  '#4d6bfe',
+  'var(--primary)',
   '#22b8cf',
   '#f59f00',
-  '#7950f2',
+  'var(--chart-purple)',
   '#12b886',
   '#f06595',
   '#868e96',
   '#e8590c',
-  '#3b5bdb',
+  'var(--chart-indigo)',
   '#94d82d',
 ];
 const TOKEN_COLORS = ['#0C70F3', '#60B3FE', '#A0DCFD'];
-const axisTick = { fill: '#8b8b8b', fontSize: 12 };
+const axisTick = { fill: 'var(--muted)', fontSize: 12 };
 const dateTick = (v: unknown) => short(String(v));
 const compact = (v: number) =>
   new Intl.NumberFormat('zh-CN', {
@@ -331,9 +331,7 @@ function ChartCursor({
   height?: number;
 }) {
   const w = Math.min(72, width);
-  return (
-    <rect x={x + (width - w) / 2} y={y} width={w} height={height} rx={4} fill="rgba(77, 107, 254, 0.10)" />
-  );
+  return <rect x={x + (width - w) / 2} y={y} width={w} height={height} rx={4} fill="var(--chart-cursor)" />;
 }
 
 function CostTooltip({
@@ -415,7 +413,7 @@ export function CostChart({
       <div className="chart">
         <ResponsiveContainer width="100%" height="100%">
           <BarChart data={rows} margin={{ top: 12, right: 12, bottom: 0, left: 0 }}>
-            <CartesianGrid strokeDasharray="0" vertical={false} stroke="#e6e8ee" />
+            <CartesianGrid strokeDasharray="0" vertical={false} stroke="var(--chart-grid)" />
             <XAxis
               dataKey="date"
               tickFormatter={dateTick}
@@ -442,7 +440,7 @@ export function CostChart({
                 />
               ))
             ) : (
-              <Bar dataKey="cost" fill="#4d6bfe" maxBarSize={72} isAnimationActive={false} />
+              <Bar dataKey="cost" fill="var(--primary)" maxBarSize={72} isAnimationActive={false} />
             )}
           </BarChart>
         </ResponsiveContainer>
@@ -531,7 +529,7 @@ export function ModelUsageSection({ models, currency }: { models: ModelUsageSumm
             <ModelCard title="API 请求次数" total={`${number(m.requests)} 次`}>
               <ResponsiveContainer width="100%" height="100%">
                 <BarChart data={m.series} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
-                  <CartesianGrid vertical={false} stroke="#e6e8ee" />
+                  <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
                   <XAxis
                     dataKey="date"
                     tickFormatter={dateTick}
@@ -550,13 +548,15 @@ export function ModelUsageSection({ models, currency }: { models: ModelUsageSumm
                   />
                   <Tooltip
                     content={
-                      <SimpleTooltip rows={[{ key: 'requests', label: '请求次数', color: '#4d6bfe' }]} />
+                      <SimpleTooltip
+                        rows={[{ key: 'requests', label: '请求次数', color: 'var(--primary)' }]}
+                      />
                     }
                     cursor={<ChartCursor />}
                   />
                   <Bar
                     dataKey="requests"
-                    fill="#4d6bfe"
+                    fill="var(--primary)"
                     maxBarSize={48}
                     radius={[3, 3, 0, 0]}
                     isAnimationActive={false}
@@ -568,7 +568,7 @@ export function ModelUsageSection({ models, currency }: { models: ModelUsageSumm
               <ModelCard title="Tokens" total={number(m.inputTokens + m.outputTokens)}>
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={m.series} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
-                    <CartesianGrid vertical={false} stroke="#e6e8ee" />
+                    <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
                     <XAxis
                       dataKey="date"
                       tickFormatter={dateTick}

@@ -17,6 +17,7 @@ import { CostChart, DateRangePicker, ModelUsageSection, presetRange, rangeLabel 
 import type { CostGroup, DateRange } from './usage';
 import { FilterMenu, Progress, UsageFigure, WhaleMark } from './widgets';
 import { Select } from './select';
+import { ThemePicker } from './theme';
 import './styles.css';
 
 const STORAGE = 'ds-balance.portal.keys';
@@ -133,6 +134,9 @@ function Welcome({ demo, onAdd }: { demo: boolean; onAdd: (keys: string[], remem
           <ShieldCheck size={14} />
           服务端只用 Key 的指纹匹配记录，不保存你填写的原文。
         </p>
+        <div className="auth-appearance">
+          <ThemePicker />
+        </div>
       </section>
     </main>
   );
@@ -207,9 +211,17 @@ function Report({
           <span className="brand-word">deepseek</span>
           <span className="brand-badge">用量查询</span>
         </div>
-        <button className="icon-button" title="刷新" aria-label="刷新" onClick={() => setTick((n) => n + 1)}>
-          <RefreshCw size={17} className={loading ? 'spin' : ''} />
-        </button>
+        <div className="portal-header-actions">
+          <ThemePicker />
+          <button
+            className="icon-button"
+            title="刷新"
+            aria-label="刷新"
+            onClick={() => setTick((n) => n + 1)}
+          >
+            <RefreshCw size={17} className={loading ? 'spin' : ''} />
+          </button>
+        </div>
       </header>
       <main className="content portal-content">
         {demo && (
