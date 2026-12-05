@@ -1,6 +1,7 @@
 /** Shared hooks and small components for the admin pages. */
 import { useCallback, useEffect, useState } from 'react';
 import type { ReactNode } from 'react';
+import type { Account, SyncErrorKind } from '@ds-balance/shared';
 import { api } from '../api';
 import { ErrorBox, useApp } from '../ui';
 export function useResource<T>(path: string) {
@@ -94,3 +95,21 @@ export const earliestTracking = () => {
     day: '2-digit',
   }).format(date);
 };
+/** Short status for an account whose last sync failed, by what the admin has to do about it. */
+export const syncErrorLabel: Record<SyncErrorKind, string> = {
+  auth: '登录已失效',
+  schema: '官方接口可能已变更',
+  network: '暂时连不上官方',
+  other: '同步异常',
+};
+const syncErrorAdvice: Record<SyncErrorKind, string> = {
+  auth: '请编辑该账号重新登录 DeepSeek 后保存。',
+  schema:
+    'DeepSeek 返回的数据格式和本程序预期不一致，为避免记错账已暂停同步。重新登录一般无法解决，请升级 DeepSeek Balance 到最新版本；已是最新版本请到项目仓库反馈。',
+  network: '系统会按同步周期自动重试；长时间未恢复请检查服务器网络。',
+  other: '请检查账号设置与官方接口状态。',
+};
+export function syncErrorText(account: Pick<Account, 'name' | 'syncError' | 'syncErrorKind'>): string {
+  const kind = account.syncErrorKind ?? 'other';
+  return `官方账号「${account.name}」${syncErrorLabel[kind]}：${account.syncError || '同步失败'}。${syncErrorAdvice[kind]}当前余额与消费可能尚未更新。`;
+}

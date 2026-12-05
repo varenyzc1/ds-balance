@@ -3,7 +3,7 @@ import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { audit, db, type KeyRow } from './db.js';
 import { officialMask, verifyApiKey } from './deepseek.js';
-import { checkBalanceAlerts } from './notifications.js';
+import { checkAdminAlerts } from './notifications.js';
 import {
   checkPortalAlerts,
   deleteNotifier,
@@ -15,7 +15,7 @@ import {
 import { isSyncing, syncAccount } from './sync.js';
 import type { PortalKey, PortalLookupResponse, SyncResult } from '@ds-balance/shared';
 import { config } from './config.js';
-import { addDays, dateInZone, keyRowsByHash, usageForKeys, validDate } from './queries.js';
+import { addDays, dateInZone, forecasts, keyRowsByHash, usageForKeys, validDate } from './queries.js';
 import { AppError, amount, fingerprint } from './security.js';
 const date = z.string().refine(validDate, '日期无效');
 const lookupInput = z.object({
@@ -28,7 +28,7 @@ const lookupInput = z.object({
   keyId: z.string().max(64).optional(),
   currency: z.enum(['CNY', 'USD']).optional(),
 });
-function portalKey(row: KeyRow): PortalKey {
+function portalKey(row: KeyRow, forecast: PortalKey['forecast']): PortalKey {
   return {
     id: row.id,
     name: row.name,
@@ -39,6 +39,7 @@ function portalKey(row: KeyRow): PortalKey {
     currency: row.currency,
     trackingFrom: row.tracking_from,
     lastSyncAt: row.last_sync_at,
+    forecast,
   };
 }
 const VERIFY_WINDOW = 15 * 60000;
@@ -121,7 +122,7 @@ async function refreshAccounts(accountIds: string[]): Promise<boolean> {
       lastPortalSync.set(id, now);
       run = syncAccount(id)
         .then(async (result) => {
-          await checkBalanceAlerts().catch(() => {});
+          await checkAdminAlerts();
           await checkPortalAlerts().catch(() => {});
           return result;
         })
@@ -197,9 +198,10 @@ export function portalRouter() {
             .get(...visible.map((row) => row.id)) as { first: string | null }
         ).first
       : null;
+    const paces = forecasts(visible);
     const response: PortalLookupResponse = {
       results,
-      keys: visible.map(portalKey),
+      keys: visible.map((row) => portalKey(row, paces.get(row.id) ?? null)),
       usage: visible.length ? usageForKeys(visible, from, to, keyId, currency) : null,
       firstUsageDate: first,
       ...(synced ? {} : { syncWarning: '本次未能从官方获取最新数据，显示的是上次同步的结果' }),

@@ -21,12 +21,13 @@ export async function syncAccount(id: string): Promise<SyncResult> {
   try {
     const creds = credentials(account);
     if (creds.apiKey?.trim() && !creds.apiKey.startsWith('sk-') && !creds.userToken?.trim())
-      throw new Error(
+      throw new official.DeepSeekError(
         '保存的内容不是 API Key，也还没有官方登录 Token。请编辑该账号，在「官方密码」填写 DeepSeek 密码后保存；不要把密码填进 API Key',
+        'auth',
       );
     const balance = await official.fetchBalance(creds);
     if (balance.currency !== account.currency)
-      throw new Error('官方余额币种与账号设置不一致，请核对账号币种');
+      throw new official.DeepSeekError('官方余额币种与账号设置不一致，请核对账号币种', 'other');
     db.prepare('UPDATE accounts SET balance=?,granted_balance=?,topped_up_balance=? WHERE id=?').run(
       money(balance.balance),
       money(balance.grantedBalance),
@@ -51,8 +52,9 @@ export async function syncAccount(id: string): Promise<SyncResult> {
     const warnings: string[] = [];
     if (keys.length) {
       if (!creds.userToken)
-        throw new Error(
+        throw new official.DeepSeekError(
           '已更新官方余额；同步各 Key 用量需要官方登录 Token，用它读取你创建的 API Key 并查询这些 Key 的用量',
+          'auth',
         );
       const today = dateInZone();
       // Retry recent days for delayed official aggregation; new keys always backfill from accounting start.
@@ -97,14 +99,16 @@ export async function syncAccount(id: string): Promise<SyncResult> {
         for (const row of records) {
           const key = keyMap.get(row.officialKeyName);
           if (!key) continue;
-          if (row.currency !== account.currency) throw new Error('官方用量数据币种不一致，已取消本次写入');
-          if (row.date < start || row.date > today) throw new Error('官方数据日期超出同步范围，已取消写入');
+          if (row.currency !== account.currency)
+            throw new official.DeepSeekError('官方用量数据币种不一致，已取消本次写入', 'other');
+          if (row.date < start || row.date > today)
+            throw new official.DeepSeekError('官方数据日期超出同步范围，已取消写入');
           if (
             [row.cost, row.inputTokens, row.outputTokens, row.cacheHitTokens, row.requests].some(
               (n) => !Number.isFinite(n) || n < 0,
             )
           )
-            throw new Error('官方用量数据包含无效数值');
+            throw new official.DeepSeekError('官方用量数据包含无效数值');
           insert.run(
             key.id,
             row.date,
@@ -137,22 +141,22 @@ export async function syncAccount(id: string): Promise<SyncResult> {
       (keys.length
         ? '余额和用量已同步'
         : '已同步官方余额；各 Key 实时用量见下方「官方 API Key 用量」，登记预算后才计入个人账本');
-    db.prepare("UPDATE accounts SET last_sync_at=?,sync_status='ok',sync_error=? WHERE id=?").run(
-      new Date().toISOString(),
-      warning || null,
-      id,
-    );
+    db.prepare(
+      "UPDATE accounts SET last_sync_at=?,sync_status='ok',sync_error=?,sync_error_kind=NULL WHERE id=?",
+    ).run(new Date().toISOString(), warning || null, id);
     await notifySyncRecovered(account);
     return { accountId: id, ok: true, message, records: count };
   } catch (error) {
     // Adapter errors contain no credentials. Avoid exposing unexpected network bodies.
     const message = error instanceof Error ? error.message : '同步失败';
-    db.prepare("UPDATE accounts SET sync_status='error',sync_error=? WHERE id=?").run(
+    const kind = error instanceof official.DeepSeekError ? error.kind : 'other';
+    db.prepare("UPDATE accounts SET sync_status='error',sync_error=?,sync_error_kind=? WHERE id=?").run(
       message.slice(0, 500),
+      kind,
       id,
     );
-    await notifySyncFailure(account, message);
-    return { accountId: id, ok: false, message, records: 0 };
+    await notifySyncFailure(account, message, kind);
+    return { accountId: id, ok: false, message, records: 0, errorKind: kind };
   } finally {
     syncing.delete(id);
   }

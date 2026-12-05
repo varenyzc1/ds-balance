@@ -1,7 +1,7 @@
 import { db, getSetting, setSetting } from './db.js';
 import { config } from './config.js';
 import { syncAll } from './sync.js';
-import { checkBalanceAlerts, storedNotifications, sendDailyReport } from './notifications.js';
+import { checkAdminAlerts, storedNotifications, sendDailyReport } from './notifications.js';
 import { checkPortalAlerts, portalDailyTick } from './portalNotify.js';
 import { dateInZone } from './queries.js';
 import { defaultSettings } from './app.js';
@@ -17,7 +17,7 @@ export async function schedulerTick(now = new Date()): Promise<void> {
     if (now.getTime() - lastSync >= settings.syncIntervalMinutes * 60000) {
       lastSync = now.getTime();
       await syncAll();
-      await checkBalanceAlerts().catch(() => {});
+      await checkAdminAlerts();
       await checkPortalAlerts().catch(() => {});
     }
     // Users' own Feishu daily reports (portal); failures are recorded per config and retried.

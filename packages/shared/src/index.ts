@@ -20,7 +20,28 @@ export interface Account {
   lastSyncAt: string | null;
   syncStatus: 'never' | 'ok' | 'error';
   syncError: string | null;
+  /** Why the last sync failed; null when it succeeded or never ran. */
+  syncErrorKind: SyncErrorKind | null;
   createdAt: string;
+}
+/**
+ * auth: login token expired or rejected (log in again); schema: DeepSeek answered in a shape this
+ * version does not understand, usually after an upstream change (upgrade DeepSeek Balance);
+ * network: DeepSeek unreachable, rate limited or failing (retried automatically); other: anything else.
+ */
+export type SyncErrorKind = 'auth' | 'schema' | 'network' | 'other';
+/**
+ * Spending pace of a budgeted key: the average daily cost over the last complete days (at most 7,
+ * never before the accounting start), and when the remaining budget runs out at that pace.
+ */
+export interface KeyForecast {
+  dailyAverage: number;
+  /** Complete days the average covers; 0 when accounting started today. */
+  days: number;
+  /** 0 when the budget is already used up; null when there was no spending to extrapolate. */
+  daysLeft: number | null;
+  /** YYYY-MM-DD (Beijing) the budget runs out at this pace; null with daysLeft null or 0. */
+  exhaustDate: string | null;
 }
 export interface ApiKey {
   id: string;
@@ -43,6 +64,19 @@ export interface ApiKey {
    * (official mask is usable); manual = an admin must enter the full key.
    */
   portalStatus: 'linked' | 'auto' | 'manual';
+  /** null for keys without a budget. */
+  forecast: KeyForecast | null;
+  createdAt: string;
+}
+/** One change of a key's budget or alert threshold; oldBudget is null for the key's registration. */
+export interface BudgetChange {
+  id: string;
+  actor: string;
+  oldBudget: number | null;
+  newBudget: number;
+  oldThreshold: number | null;
+  newThreshold: number;
+  note: string;
   createdAt: string;
 }
 export interface UsagePoint {
@@ -94,6 +128,19 @@ export interface UsageResponse {
   byCurrency: { currency: string; cost: number }[];
   /** Sorted by cost desc; empty until a sync has stored per-model detail. */
   models?: ModelUsageSummary[];
+  /** Totals of the comparable earlier window, for 「较上一周期」. */
+  previous?: PreviousPeriod;
+}
+export interface PreviousPeriod {
+  from: string;
+  to: string;
+  /** e.g. 上月同期, 上月, 前一天, 前 7 天 */
+  label: string;
+  cost: number;
+  requests: number;
+  tokens: number;
+  /** False when part of the window lies before the accounting start, so zeros mean "not tracked". */
+  complete: boolean;
 }
 export interface Dashboard {
   accounts: Account[];
@@ -115,6 +162,7 @@ export interface PortalKey {
   currency: string;
   trackingFrom: string;
   lastSyncAt: string | null;
+  forecast: KeyForecast | null;
 }
 /** unverified: matched an imported key but DeepSeek could not be reached (or rate limited); retry later. */
 export type PortalKeyStatus = 'ok' | 'unknown' | 'unverified';
@@ -182,6 +230,11 @@ export interface NotificationSettings {
   dailyEnabled: boolean;
   dailyTime: string;
   timezone: string;
+  /** Alert when a monitored key's spending today reaches anomalyMultiplier × its recent daily average. */
+  anomalyEnabled: boolean;
+  anomalyMultiplier: number;
+  /** Spending below this (in the key's currency) never counts as an anomaly. */
+  anomalyMinCost: number;
   lastDailyDate: string | null;
   lastNotificationAt: string | null;
   lastError: string | null;
@@ -238,6 +291,8 @@ export interface KeyInput {
   budget: number;
   alertThreshold?: number;
   enabled?: boolean;
+  /** Reason recorded in the budget history when budget or threshold changes. */
+  budgetNote?: string;
 }
 export interface OfficialKey {
   name: string;
@@ -271,6 +326,7 @@ export interface SyncResult {
   ok: boolean;
   message: string;
   records: number;
+  errorKind?: SyncErrorKind;
 }
 
 /** All routes are prefixed /api. Mutations require X-CSRF-Token from session response; auth uses HttpOnly cookie.
@@ -288,8 +344,9 @@ export interface SyncResult {
  GET|POST /admin/accounts/browser-login, GET|DELETE /admin/accounts/browser-login/:id (visible Chrome on the server machine)
  POST /admin/accounts/:id/sync -> SyncResult; POST /admin/sync -> SyncResult[]
  GET /admin/keys -> ApiKey[]; POST /admin/keys KeyInput -> ApiKey; PATCH /admin/keys/:id Partial<KeyInput> -> ApiKey; DELETE /admin/keys/:id -> {ok:true}
+ GET /admin/keys/:id/budget-history -> BudgetChange[] (newest first)
  GET /admin/users -> User[]; POST /admin/users {username,password,displayName} -> User; PATCH /admin/users/:id {displayName?,password?} -> User
- GET /admin/notifications -> NotificationSettings; PUT /admin/notifications {enabled,domain?,appId?,appSecret?,chatId?,chatName?,dailyEnabled,dailyTime,timezone} -> NotificationSettings
+ GET /admin/notifications -> NotificationSettings; PUT /admin/notifications {enabled,domain?,appId?,appSecret?,chatId?,chatName?,dailyEnabled,dailyTime,timezone,anomalyEnabled?,anomalyMultiplier?,anomalyMinCost?} -> NotificationSettings
    (blank appSecret keeps current unless appId/domain changed; sends as the Feishu custom app's bot via tenant_access_token)
  POST /admin/notifications/chats {domain?,appId?,appSecret?} -> FeishuChat[] (groups the bot joined; blank fields use saved values)
  POST /admin/notifications/test -> {ok:true}; POST /admin/notifications/daily -> {ok:true}; GET /admin/notifications/logs -> NotificationLog[]

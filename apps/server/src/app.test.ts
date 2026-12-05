@@ -278,7 +278,14 @@ test('full API workflow preserves scoped access, exact accounting, secret protec
     assert.equal(usage.totals.requests, 2);
     assert.equal(usage.totals.inputTokens, 1000);
     broken = true;
-    assert.equal((await syncAccount(accountId)).ok, false);
+    const failed = await syncAccount(accountId);
+    assert.equal(failed.ok, false);
+    // An unreadable usage response means the upstream contract changed, not that the token expired.
+    assert.equal(failed.errorKind, 'schema');
+    const brokenAccount = (await admin.get('/api/admin/accounts')).body.find(
+      (a: { id: string }) => a.id === accountId,
+    );
+    assert.equal(brokenAccount.syncErrorKind, 'schema');
     broken = false;
     assert.equal((await adminKey(keyId)).used, 0.002);
     await admin.get('/api/usage?from=2026-02-30&to=2026-03-01').expect(400);
@@ -898,19 +905,200 @@ test('a failing official account is reported to the admin group once per 12 hour
   const { notifySyncFailure, notifySyncRecovered } = await import('./notifications.js');
   const account = { id: 'acct-sync-alert', name: '测试账号' };
   const before = sent;
-  await notifySyncFailure(account, 'DeepSeek 凭据无效或过期；平台接口需要 userToken');
+  await notifySyncFailure(account, 'DeepSeek 凭据无效或过期；平台接口需要 userToken', 'auth');
   assert.equal(sent, before + 1);
   assert.equal(lastCard!.header.template, 'red');
   assert.match(JSON.stringify(lastCard), /Token 可能已过期/);
-  await notifySyncFailure(account, 'DeepSeek 凭据无效或过期；平台接口需要 userToken');
+  await notifySyncFailure(account, 'DeepSeek 凭据无效或过期；平台接口需要 userToken', 'auth');
   assert.equal(sent, before + 1, 'repeated failures within 12 hours are not re-sent');
-  await notifySyncRecovered(account);
+  // A different kind of failure is reported at once: here the interface changed after a new login.
+  await notifySyncFailure(account, 'DeepSeek 用量响应结构不支持', 'schema');
   assert.equal(sent, before + 2);
+  assert.equal(lastCard!.header.template, 'orange');
+  assert.match(lastCard!.header.title.content, /接口可能已调整/);
+  assert.match(JSON.stringify(lastCard), /升级到最新版本/);
+  await notifySyncRecovered(account);
+  assert.equal(sent, before + 3);
   assert.equal(lastCard!.header.template, 'green');
   await notifySyncRecovered(account);
-  assert.equal(sent, before + 2, 'recovery is only announced after a reported failure');
+  assert.equal(sent, before + 3, 'recovery is only announced after a reported failure');
   // After recovery, a new failure is reported again right away.
-  await notifySyncFailure(account, 'DeepSeek 接口 HTTP 500');
-  assert.equal(sent, before + 3);
+  await notifySyncFailure(account, 'DeepSeek 接口 HTTP 500', 'network');
+  assert.equal(sent, before + 4);
+  assert.match(lastCard!.header.title.content, /暂时无法连接/);
   await notifySyncRecovered(account);
+});
+
+test('previous-period windows compare months with months and other ranges with the days before', async () => {
+  const { previousWindow } = await import('./queries.js');
+  assert.deepEqual(previousWindow('2026-12-01', '2026-12-06'), {
+    from: '2026-11-01',
+    to: '2026-11-06',
+    label: '上月同期',
+  });
+  assert.deepEqual(previousWindow('2026-11-01', '2026-11-30'), {
+    from: '2026-10-01',
+    to: '2026-10-31',
+    label: '上月',
+  });
+  // Month-to-date past the end of a shorter previous month stops at that month's last day.
+  assert.deepEqual(previousWindow('2026-03-01', '2026-03-30'), {
+    from: '2026-02-01',
+    to: '2026-02-28',
+    label: '上月同期',
+  });
+  assert.deepEqual(previousWindow('2026-12-06', '2026-12-06'), {
+    from: '2026-12-05',
+    to: '2026-12-05',
+    label: '前一天',
+  });
+  assert.deepEqual(previousWindow('2026-11-30', '2026-12-06'), {
+    from: '2026-11-23',
+    to: '2026-11-29',
+    label: '前 7 天',
+  });
+});
+
+test('keys carry a spending forecast, usage a previous period, and budget changes a history', async () => {
+  const { addDays } = await import('./queries.js');
+  const { encrypt } = await import('./security.js');
+  const accountId = 'acct-forecast';
+  db.prepare(
+    `INSERT INTO accounts (id,name,api_key,user_token,masked_key,tracking_from,currency,last_sync_at,sync_status,created_at)
+     VALUES (?,?,?,?,?,?,?,?,?,?)`,
+  ).run(
+    accountId,
+    '预估账号',
+    encrypt(''),
+    encrypt(''),
+    '用户 Token 接入',
+    addDays(today, -20),
+    'CNY',
+    new Date().toISOString(),
+    'ok',
+    new Date().toISOString(),
+  );
+  const created = await admin
+    .post('/api/admin/keys')
+    .set('X-CSRF-Token', adminCsrf)
+    .send({
+      accountId,
+      name: '预估 Key',
+      officialKeyName: 'forecast-key',
+      budget: 100,
+      alertThreshold: 10,
+      budgetNote: '初始预算',
+    })
+    .expect(201);
+  const keyId = created.body.id as string;
+  // No spending yet: nothing to extrapolate.
+  assert.deepEqual(created.body.forecast, { dailyAverage: 0, days: 7, daysLeft: null, exhaustDate: null });
+  const usage = db.prepare(
+    'INSERT INTO usage_daily (key_id,date,cost,input_tokens,output_tokens,cache_hit_tokens,requests) VALUES (?,?,?,?,?,?,?)',
+  );
+  // Two yuan a day for the 13 days before today, one yuan so far today.
+  for (let day = 13; day >= 1; day--) usage.run(keyId, addDays(today, -day), 2_000_000, 100, 50, 0, 3);
+  usage.run(keyId, today, 1_000_000, 50, 25, 0, 1);
+  db.prepare('UPDATE api_keys SET last_sync_at=? WHERE id=?').run(new Date().toISOString(), keyId);
+
+  const key = await adminKey(keyId);
+  assert.equal(key.remaining, 100 - 27);
+  assert.deepEqual(key.forecast, {
+    dailyAverage: 2,
+    days: 7,
+    daysLeft: 36,
+    exhaustDate: addDays(today, 36),
+  });
+
+  const week = (
+    await admin
+      .get(`/api/usage?from=${addDays(today, -6)}&to=${today}&keyId=${keyId}&currency=CNY`)
+      .expect(200)
+  ).body;
+  assert.equal(week.totals.cost, 13);
+  assert.deepEqual(week.previous, {
+    from: addDays(today, -13),
+    to: addDays(today, -7),
+    label: '前 7 天',
+    cost: 14,
+    requests: 21,
+    tokens: 1050,
+    complete: true,
+  });
+  // A window reaching back before the accounting start cannot say "there was no spending".
+  const longer = (
+    await admin
+      .get(`/api/usage?from=${addDays(today, -19)}&to=${today}&keyId=${keyId}&currency=CNY`)
+      .expect(200)
+  ).body;
+  assert.equal(longer.previous.complete, false);
+
+  await admin
+    .patch(`/api/admin/keys/${keyId}`)
+    .set('X-CSRF-Token', adminCsrf)
+    .send({ budget: 150, budgetNote: '追加 50' })
+    .expect(200);
+  await admin
+    .patch(`/api/admin/keys/${keyId}`)
+    .set('X-CSRF-Token', adminCsrf)
+    .send({ name: '预估 Key（改名）' })
+    .expect(200);
+  const history = (await admin.get(`/api/admin/keys/${keyId}/budget-history`).expect(200)).body;
+  assert.equal(history.length, 2, 'renaming does not touch the budget history');
+  assert.deepEqual(
+    history.map((h: { oldBudget: number | null; newBudget: number; note: string; actor: string }) => [
+      h.oldBudget,
+      h.newBudget,
+      h.note,
+      h.actor,
+    ]),
+    [
+      [100, 150, '追加 50', 'admin'],
+      [null, 100, '初始预算', 'admin'],
+    ],
+  );
+  await admin.get('/api/admin/keys/unknown/budget-history').expect(404);
+  await supertest(app).get(`/api/admin/keys/${keyId}/budget-history`).expect(401);
+
+  // Usage anomalies: today's spending against the recent daily average, once per key and day.
+  const { checkUsageAnomalies } = await import('./notifications.js');
+  const settings = (await admin.get('/api/admin/notifications').expect(200)).body;
+  assert.equal(settings.anomalyEnabled, false);
+  await admin
+    .put('/api/admin/notifications')
+    .set('X-CSRF-Token', adminCsrf)
+    .send({
+      enabled: true,
+      dailyEnabled: settings.dailyEnabled,
+      dailyTime: settings.dailyTime,
+      timezone: settings.timezone,
+      anomalyEnabled: true,
+      anomalyMultiplier: 3,
+      anomalyMinCost: 5,
+    })
+    .expect(200);
+  const before = sent;
+  await checkUsageAnomalies(today);
+  assert.equal(sent, before, 'one yuan against a two-yuan average is normal');
+  db.prepare('UPDATE usage_daily SET cost=? WHERE key_id=? AND date=?').run(7_000_000, keyId, today);
+  await checkUsageAnomalies(today);
+  assert.equal(sent, before + 1);
+  assert.match(lastCard!.header.title.content, /用量异常/);
+  assert.match(JSON.stringify(lastCard), /预估 Key/);
+  assert.match(JSON.stringify(lastCard), /3\.5 倍/);
+  await checkUsageAnomalies(today);
+  assert.equal(sent, before + 1, 'the same key is reported at most once a day');
+  const kinds = (await admin.get('/api/admin/notifications/logs')).body.map((l: { kind: string }) => l.kind);
+  assert.ok(kinds.includes('anomaly'));
+  await admin
+    .put('/api/admin/notifications')
+    .set('X-CSRF-Token', adminCsrf)
+    .send({
+      enabled: settings.enabled,
+      dailyEnabled: settings.dailyEnabled,
+      dailyTime: settings.dailyTime,
+      timezone: settings.timezone,
+      anomalyEnabled: false,
+    })
+    .expect(200);
 });

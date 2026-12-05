@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { Check, ChevronDown, ChevronLeft, ChevronRight } from 'lucide-react';
-import type { ModelUsageSummary, UsagePoint } from '@ds-balance/shared';
+import { Check, ChevronDown, ChevronLeft, ChevronRight, Download } from 'lucide-react';
+import type { ModelUsageSummary, UsagePoint, UsageResponse } from '@ds-balance/shared';
 import { money, number } from './api';
 
 /* ---------- dates (all YYYY-MM-DD in Asia/Shanghai) ---------- */
@@ -612,5 +612,92 @@ export function ModelUsageSection({ models, currency }: { models: ModelUsageSumm
         </div>
       ))}
     </section>
+  );
+}
+
+/* ---------- CSV export ---------- */
+
+/** Quotes a cell; text starting like a formula is prefixed so spreadsheets never evaluate it. */
+function csvCell(value: string | number): string {
+  if (typeof value === 'number') return String(value);
+  const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
+  return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
+}
+/** Daily rows of the shown usage, split the same way as the chart (by API key or by call type). */
+export function usageCsv(usage: UsageResponse, currency: string, group: CostGroup): string {
+  const rows: (string | number)[][] =
+    group === 'apiKey'
+      ? [
+          ['日期', 'API Key', '币种', '消费金额', '请求次数', 'Tokens'],
+          ...usage.series.flatMap((point) =>
+            (point.byKey ?? []).map((k) => [point.date, k.name, currency, k.cost, k.requests, k.tokens]),
+          ),
+        ]
+      : [
+          [
+            '日期',
+            '调用类型',
+            '币种',
+            '消费金额',
+            '请求次数',
+            '缓存命中输入 Tokens',
+            '缓存未命中输入 Tokens',
+            '输出 Tokens',
+          ],
+          ...(usage.models ?? [])
+            .flatMap((model) =>
+              model.series
+                .filter((day) => day.cost > 0 || day.requests > 0)
+                .map((day) => [
+                  day.date,
+                  model.model,
+                  currency,
+                  day.cost,
+                  day.requests,
+                  day.cacheHitTokens,
+                  day.cacheMissTokens,
+                  day.outputTokens,
+                ]),
+            )
+            .sort(
+              (a, b) => String(a[0]).localeCompare(String(b[0])) || String(a[1]).localeCompare(String(b[1])),
+            ),
+        ];
+  return rows.map((row) => row.map(csvCell).join(',')).join('\r\n') + '\r\n';
+}
+export function ExportCsvButton({
+  usage,
+  currency,
+  group,
+}: {
+  usage: UsageResponse | null;
+  currency: string;
+  group: CostGroup;
+}) {
+  return (
+    <button
+      type="button"
+      className="usage-export"
+      disabled={!usage}
+      title={group === 'apiKey' ? '按 API Key 导出每日明细' : '按调用类型导出每日明细'}
+      onClick={() => {
+        if (!usage) return;
+        // BOM so Excel opens the UTF-8 Chinese headers correctly.
+        const blob = new Blob(['\ufeff', usageCsv(usage, currency, group)], {
+          type: 'text/csv;charset=utf-8',
+        });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.download = `deepseek-usage-${usage.from}_${usage.to}-${group === 'apiKey' ? 'keys' : 'models'}.csv`;
+        document.body.append(link);
+        link.click();
+        link.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+      }}
+    >
+      <Download size={15} />
+      导出 CSV
+    </button>
   );
 }

@@ -1,12 +1,12 @@
 /** Key 与预算: register keys, assign budgets, owners and alert thresholds. */
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { KeyRound, Pencil, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react';
-import type { Account, ApiKey, OfficialKey, User } from '@ds-balance/shared';
+import { History, KeyRound, Pencil, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react';
+import type { Account, ApiKey, BudgetChange, OfficialKey, User } from '@ds-balance/shared';
 import { api, dateTime, money, number } from '../api';
 import { Empty, ErrorBox, Loading, Modal, useApp } from '../ui';
 import { Combobox, Select } from '../select';
-import { Progress } from '../widgets';
+import { ForecastLine, Progress } from '../widgets';
 import { useResource, PageHeader, Retry, Status, useMutation } from './common';
 function PortalStatus({ status }: { status: ApiKey['portalStatus'] }) {
   if (status === 'linked') return <Status ok text="可查询" />;
@@ -28,6 +28,7 @@ export function KeysPage() {
   const [search, setSearch] = useState('');
   const [editing, setEditing] = useState<ApiKey | 'new' | null>(null);
   const [deleting, setDeleting] = useState<ApiKey | null>(null);
+  const [history, setHistory] = useState<ApiKey | null>(null);
   const mutation = useMutation();
   const keys =
     resource.data?.filter((k) =>
@@ -117,9 +118,12 @@ export function KeysPage() {
                     </td>
                     <td>
                       {k.budget > 0 ? (
-                        <strong className={k.remaining <= k.alertThreshold ? 'warning-text' : ''}>
-                          {money(k.remaining, k.currency)}
-                        </strong>
+                        <>
+                          <strong className={k.remaining <= k.alertThreshold ? 'warning-text' : ''}>
+                            {money(k.remaining, k.currency)}
+                          </strong>
+                          <ForecastLine forecast={k.forecast} currency={k.currency} />
+                        </>
                       ) : (
                         <span className="muted">—</span>
                       )}
@@ -129,6 +133,14 @@ export function KeysPage() {
                     </td>
                     <td>
                       <div className="actions">
+                        <button
+                          className="icon-button"
+                          aria-label={`${k.name} 的预算调整记录`}
+                          title="预算调整记录"
+                          onClick={() => setHistory(k)}
+                        >
+                          <History size={16} />
+                        </button>
                         <button
                           className="icon-button"
                           aria-label={`编辑 ${k.name}`}
@@ -167,6 +179,7 @@ export function KeysPage() {
           }}
         />
       )}
+      {history && <BudgetHistory apiKey={history} onClose={() => setHistory(null)} />}
       {deleting && (
         <Modal title="确认删除 Key" onClose={() => setDeleting(null)}>
           <p>确定删除「{deleting.name}」的本地登记和预算分配？此操作无法撤销。</p>
@@ -234,6 +247,7 @@ function KeyEditor({
       budget: Number(f.get('budget')),
       alertThreshold: Number(f.get('alertThreshold')),
       enabled: f.get('enabled') === 'on',
+      budgetNote: String(f.get('budgetNote') || '').trim() || undefined,
     };
     await mutation.run(async () => {
       await api(editing ? `/admin/keys/${value.id}` : '/admin/keys', editing ? 'PATCH' : 'POST', body);
@@ -346,6 +360,10 @@ function KeyEditor({
             />
           </label>
         </div>
+        <label>
+          调整说明 <small>（选填，预算或阈值有变化时记入调整记录，例如「12 月追加 50 元」）</small>
+          <input name="budgetNote" maxLength={200} autoComplete="off" />
+        </label>
         <label className="checkbox">
           <input type="checkbox" name="enabled" defaultChecked={editing ? value.enabled : true} />
           启用该 Key 的监控与告警（不影响官方 Key 可用性）
@@ -360,6 +378,47 @@ function KeyEditor({
           </button>
         </div>
       </form>
+    </Modal>
+  );
+}
+function BudgetHistory({ apiKey, onClose }: { apiKey: ApiKey; onClose: () => void }) {
+  const history = useResource<BudgetChange[]>(`/admin/keys/${apiKey.id}/budget-history`);
+  const amount = (value: number | null) => (value === null ? '—' : money(value, apiKey.currency));
+  return (
+    <Modal title={`预算调整记录 · ${apiKey.name}`} onClose={onClose}>
+      <Retry error={history.error} reload={history.reload} />
+      {history.loading && !history.data ? (
+        <Loading />
+      ) : history.data?.length ? (
+        <ol className="budget-history">
+          {history.data.map((change) => (
+            <li key={change.id}>
+              <div className="row-between">
+                <strong>
+                  {change.oldBudget === null
+                    ? `登记，预算 ${amount(change.newBudget)}`
+                    : change.oldBudget === change.newBudget
+                      ? `预算不变 ${amount(change.newBudget)}`
+                      : `预算 ${amount(change.oldBudget)} → ${amount(change.newBudget)}`}
+                </strong>
+                <span className="muted small">{dateTime(change.createdAt)}</span>
+              </div>
+              <div className="muted small">
+                {change.oldThreshold !== null && change.oldThreshold !== change.newThreshold
+                  ? `低余额阈值 ${amount(change.oldThreshold)} → ${amount(change.newThreshold)} · `
+                  : `低余额阈值 ${amount(change.newThreshold)} · `}
+                操作人 {change.actor}
+              </div>
+              {change.note && <p className="budget-history-note">{change.note}</p>}
+            </li>
+          ))}
+        </ol>
+      ) : (
+        <Empty title="还没有调整记录" text="从这个版本开始，登记 Key 和修改预算或阈值都会记录在这里。" />
+      )}
+      <div className="form-actions">
+        <button onClick={onClose}>关闭</button>
+      </div>
     </Modal>
   );
 }

@@ -3,6 +3,8 @@ import { amount, AppError } from './security.js';
 import type {
   Account,
   ApiKey,
+  KeyForecast,
+  PreviousPeriod,
   UsageResponse,
   UsagePoint,
   KeyUsageSummary,
@@ -48,13 +50,59 @@ export function publicAccount(row: AccountRow): Account {
     lastSyncAt: row.last_sync_at,
     syncStatus: row.sync_status,
     syncError: row.sync_error,
+    syncErrorKind: row.sync_status === 'error' ? (row.sync_error_kind ?? 'other') : null,
     createdAt: row.created_at,
   };
 }
 export const keySelect = `SELECT k.*, a.name as account_name, a.currency, a.tracking_from, u.display_name as owner_name,
  COALESCE((SELECT SUM(cost) FROM usage_daily d WHERE d.key_id=k.id),0) as used
  FROM api_keys k JOIN accounts a ON a.id=k.account_id LEFT JOIN users u ON u.id=k.owner_id`;
-export function publicKey(row: KeyRow): ApiKey {
+/** Complete days (ending yesterday) that the spending pace is averaged over. */
+export const FORECAST_DAYS = 7;
+/**
+ * Spending pace and run-out date per budgeted key, from the last FORECAST_DAYS complete days that lie
+ * inside the key's accounting period. Today's partial spending is already in `used` but not in the pace.
+ */
+export function forecasts(rows: KeyRow[], today = dateInZone()): Map<string, KeyForecast | null> {
+  const result = new Map<string, KeyForecast | null>();
+  if (!rows.length) return result;
+  const yesterday = addDays(today, -1);
+  const windowStart = addDays(today, -FORECAST_DAYS);
+  const sums = new Map(
+    (
+      db
+        .prepare(
+          `SELECT key_id, SUM(cost) AS cost FROM usage_daily WHERE date>=? AND date<=? AND key_id IN (${rows.map(() => '?').join(',')}) GROUP BY key_id`,
+        )
+        .all(windowStart, yesterday, ...rows.map((row) => row.id)) as { key_id: string; cost: number }[]
+    ).map((row) => [row.key_id, row.cost]),
+  );
+  for (const row of rows) {
+    if (row.budget <= 0) {
+      result.set(row.id, null);
+      continue;
+    }
+    const start = row.tracking_from > windowStart ? row.tracking_from : windowStart;
+    const days =
+      start > yesterday ? 0 : Math.round((Date.parse(yesterday) - Date.parse(start)) / 86400000) + 1;
+    const average = days ? (sums.get(row.id) ?? 0) / days : 0;
+    const remaining = row.budget - row.used;
+    const daysLeft = remaining <= 0 ? 0 : average > 0 ? Math.floor(remaining / average) : null;
+    result.set(row.id, {
+      dailyAverage: amount(Math.round(average)),
+      days,
+      daysLeft,
+      exhaustDate: daysLeft ? addDays(today, daysLeft) : null,
+    });
+  }
+  return result;
+}
+/** Public form of the keys with their forecasts (one usage query for all of them). */
+export function publicKeys(rows: KeyRow[]): ApiKey[] {
+  const paces = forecasts(rows);
+  return rows.map((row) => publicKey(row, paces.get(row.id) ?? null));
+}
+export function publicKey(row: KeyRow, forecast: KeyForecast | null): ApiKey {
   return {
     id: row.id,
     accountId: row.account_id,
@@ -73,6 +121,7 @@ export function publicKey(row: KeyRow): ApiKey {
     lastSyncAt: row.last_sync_at,
     createdAt: row.created_at,
     portalStatus: row.key_hash ? 'linked' : OFFICIAL_MASK.test(row.masked_key) ? 'auto' : 'manual',
+    forecast,
   };
 }
 /** Redacted form from the official key list (first 6 + last 4), which the portal can bind against. */
@@ -99,6 +148,57 @@ export function keyRowsByHash(hashes: string[]): KeyRow[] {
       keySelect + ` WHERE k.key_hash IN (${hashes.map(() => '?').join(',')}) ORDER BY k.created_at DESC`,
     )
     .all(...hashes) as unknown as KeyRow[];
+}
+const monthEnd = (month: string): string => {
+  const [year, m] = month.split('-').map(Number) as [number, number];
+  return new Date(Date.UTC(year, m, 0)).toISOString().slice(0, 10);
+};
+const shiftMonth = (month: string, n: number): string => {
+  const [year, m] = month.split('-').map(Number) as [number, number];
+  return new Date(Date.UTC(year, m - 1 + n, 1)).toISOString().slice(0, 7);
+};
+/**
+ * The window a range is compared with: whole months and month-to-date ranges against the previous
+ * month (上月 / 上月同期), anything else against the same number of days right before it.
+ */
+export function previousWindow(from: string, to: string): { from: string; to: string; label: string } {
+  const month = from.slice(0, 7);
+  if (from.endsWith('-01') && to.slice(0, 7) === month) {
+    const prior = shiftMonth(month, -1);
+    const priorEnd = monthEnd(prior);
+    if (to === monthEnd(month)) return { from: `${prior}-01`, to: priorEnd, label: '上月' };
+    const sameDay = `${prior}-${to.slice(8)}`;
+    return { from: `${prior}-01`, to: sameDay < priorEnd ? sameDay : priorEnd, label: '上月同期' };
+  }
+  const days = Math.round((Date.parse(to) - Date.parse(from)) / 86400000) + 1;
+  return {
+    from: addDays(from, -days),
+    to: addDays(from, -1),
+    label: days === 1 ? '前一天' : `前 ${days} 天`,
+  };
+}
+function previousPeriod(keys: KeyRow[], from: string, to: string, mixed: boolean): PreviousPeriod {
+  const window = previousWindow(from, to);
+  const sum = keys.length
+    ? (db
+        .prepare(
+          `SELECT COALESCE(SUM(cost),0) AS cost, COALESCE(SUM(requests),0) AS requests,
+           COALESCE(SUM(input_tokens+output_tokens),0) AS tokens FROM usage_daily
+           WHERE date>=? AND date<=? AND key_id IN (${keys.map(() => '?').join(',')})`,
+        )
+        .get(window.from, window.to, ...keys.map((key) => key.id)) as {
+        cost: number;
+        requests: number;
+        tokens: number;
+      })
+    : { cost: 0, requests: 0, tokens: 0 };
+  return {
+    ...window,
+    cost: mixed ? 0 : amount(sum.cost),
+    requests: sum.requests,
+    tokens: sum.tokens,
+    complete: keys.length > 0 && keys.every((key) => key.tracking_from <= window.from),
+  };
 }
 export function usageForKeys(
   visible: KeyRow[],
@@ -234,5 +334,6 @@ export function usageForKeys(
     byKey,
     byCurrency: sums,
     models,
+    previous: previousPeriod(keys, from, to, mixed),
   };
 }

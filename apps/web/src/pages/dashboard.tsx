@@ -4,10 +4,18 @@ import { CreditCard, RefreshCw, ShieldCheck } from 'lucide-react';
 import type { Account, Dashboard, SyncResult, UsageResponse } from '@ds-balance/shared';
 import { api, dateTime, money, number } from '../api';
 import { Empty, ErrorBox, Loading, useApp } from '../ui';
-import { FilterMenu, Progress, UsageFigure } from '../widgets';
-import { CostChart, DateRangePicker, ModelUsageSection, presetRange, rangeLabel } from '../usage';
+import { combineForecasts, FilterMenu, ForecastLine, PeriodDelta, Progress, UsageFigure } from '../widgets';
+import {
+  CostChart,
+  DateRangePicker,
+  ExportCsvButton,
+  ModelUsageSection,
+  presetRange,
+  rangeLabel,
+  todayCn,
+} from '../usage';
 import type { CostGroup, DateRange } from '../usage';
-import { useResource, Retry, useMutation } from './common';
+import { useResource, Retry, useMutation, syncErrorText } from './common';
 export function DashboardPage() {
   const { notify } = useApp();
   // Same default as the official usage page: this month.
@@ -77,6 +85,7 @@ export function DashboardPage() {
   const scoped = selected ? keys.filter((k) => k.id === selected) : keys;
   const budget = scoped.reduce((sum, k) => sum + k.budget, 0);
   const remaining = scoped.reduce((sum, k) => sum + k.remaining, 0);
+  const pooled = combineForecasts(scoped, todayCn());
   const officialAccounts = (data?.accounts ?? []).filter((a) => a.currency === activeCurrency);
   const sumOf = (pick: (a: Account) => number | null) =>
     officialAccounts.reduce((sum, a) => sum + (pick(a) ?? 0), 0);
@@ -108,10 +117,7 @@ export function DashboardPage() {
       {data?.accounts
         .filter((account) => account.syncStatus === 'error')
         .map((account) => (
-          <ErrorBox
-            key={account.id}
-            error={`官方账号「${account.name}」同步失败：${account.syncError || '请检查账号 Token 与官方接口状态'}。当前余额与消费可能尚未更新。`}
-          />
+          <ErrorBox key={account.id} error={syncErrorText(account)} />
         ))}
       {resource.loading && !data ? (
         <Loading />
@@ -159,6 +165,11 @@ export function DashboardPage() {
                       ? `预算总额 ${money(budget, activeCurrency)}`
                       : '管理员为你的 Key 分配预算后显示剩余'}
                 </p>
+                <ForecastLine
+                  forecast={pooled.forecast}
+                  exhausted={pooled.exhausted}
+                  currency={activeCurrency}
+                />
               </article>
               <article className="usage-card">
                 <div className="usage-card-label">累计消费</div>
@@ -225,6 +236,13 @@ export function DashboardPage() {
                   loading={usageLoading}
                   failed={Boolean(usageError)}
                 />
+                <PeriodDelta
+                  current={usage?.totals.cost ?? 0}
+                  previous={usage?.previous}
+                  pick={(p) => p.cost}
+                  currency={activeCurrency}
+                  loading={usageLoading}
+                />
               </article>
               <article className="usage-card compact">
                 <div className="usage-card-label">API 请求次数</div>
@@ -234,6 +252,12 @@ export function DashboardPage() {
                   loading={usageLoading}
                   failed={Boolean(usageError)}
                 />
+                <PeriodDelta
+                  current={usage?.totals.requests ?? 0}
+                  previous={usage?.previous}
+                  pick={(p) => p.requests}
+                  loading={usageLoading}
+                />
               </article>
               <article className="usage-card compact">
                 <div className="usage-card-label">Tokens</div>
@@ -241,6 +265,12 @@ export function DashboardPage() {
                   value={(usage?.totals.inputTokens ?? 0) + (usage?.totals.outputTokens ?? 0)}
                   loading={usageLoading}
                   failed={Boolean(usageError)}
+                />
+                <PeriodDelta
+                  current={(usage?.totals.inputTokens ?? 0) + (usage?.totals.outputTokens ?? 0)}
+                  previous={usage?.previous}
+                  pick={(p) => p.tokens}
+                  loading={usageLoading}
                 />
               </article>
             </section>
@@ -250,23 +280,30 @@ export function DashboardPage() {
                   消费金额（{activeCurrency}）
                   {!usageLoading && !usageError ? ` ${money(usage?.totals.cost ?? 0, activeCurrency)}` : ''}
                 </strong>
-                <div className="segmented usage-segmented usage-group" role="tablist" aria-label="消费分组">
-                  {(
-                    [
-                      ['model', '调用类型'],
-                      ['apiKey', 'API Key'],
-                    ] as const
-                  ).map(([value, label]) => (
-                    <button
-                      key={value}
-                      role="tab"
-                      aria-selected={group === value}
-                      className={group === value ? 'selected' : ''}
-                      onClick={() => setGroup(value)}
-                    >
-                      {label}
-                    </button>
-                  ))}
+                <div className="usage-chart-actions">
+                  <div className="segmented usage-segmented usage-group" role="tablist" aria-label="消费分组">
+                    {(
+                      [
+                        ['model', '调用类型'],
+                        ['apiKey', 'API Key'],
+                      ] as const
+                    ).map(([value, label]) => (
+                      <button
+                        key={value}
+                        role="tab"
+                        aria-selected={group === value}
+                        className={group === value ? 'selected' : ''}
+                        onClick={() => setGroup(value)}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                  <ExportCsvButton
+                    usage={usageLoading || usageError ? null : usage}
+                    currency={activeCurrency}
+                    group={group}
+                  />
                 </div>
               </div>
               <ErrorBox error={usageError} />
@@ -320,6 +357,7 @@ export function DashboardPage() {
                             : '未分配预算'}
                         </span>
                       </div>
+                      <ForecastLine forecast={k.forecast} currency={k.currency} />
                       <div className="muted small">
                         最近同步：{k.lastSyncAt ? dateTime(k.lastSyncAt) : '未同步'}
                         {!k.lastSyncAt && '，余额与消费待官方同步确认'}

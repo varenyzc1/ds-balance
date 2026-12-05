@@ -16,6 +16,9 @@ type NotificationInput = {
   dailyEnabled: boolean;
   dailyTime: string;
   timezone: string;
+  anomalyEnabled: boolean;
+  anomalyMultiplier: number;
+  anomalyMinCost: number;
 };
 function FeishuSettings({
   value,
@@ -79,13 +82,18 @@ function FeishuSettings({
             dailyEnabled: f.get('dailyEnabled') === 'on',
             dailyTime: String(f.get('dailyTime')),
             timezone: String(f.get('timezone')),
+            anomalyEnabled: f.get('anomalyEnabled') === 'on',
+            anomalyMultiplier: Number(f.get('anomalyMultiplier')),
+            anomalyMinCost: Number(f.get('anomalyMinCost')),
           });
         }}
       >
         <label className="switch-row">
           <span>
             <strong>启用告警</strong>
-            <small>Key 剩余预算低于阈值时推送；官方账号同步失败（如登录 Token 过期）时也会提醒</small>
+            <small>
+              Key 剩余预算低于阈值时推送；官方账号同步失败时也会提醒，并区分登录过期和官方接口变更
+            </small>
           </span>
           <input type="checkbox" name="enabled" defaultChecked={value.enabled} />
         </label>
@@ -189,6 +197,42 @@ function FeishuSettings({
             />
           </label>
         </div>
+        <div className="form-divider" />
+        <label className="switch-row">
+          <span>
+            <strong>用量异常提醒</strong>
+            <small>
+              监控中的 Key 今日消费达到近 7 天日均的指定倍数时推送，每个 Key
+              每天最多一次。需同时开启上方「启用告警」
+            </small>
+          </span>
+          <input name="anomalyEnabled" type="checkbox" defaultChecked={value.anomalyEnabled} />
+        </label>
+        <div className="form-grid">
+          <label>
+            倍数阈值
+            <input
+              name="anomalyMultiplier"
+              type="number"
+              min="1.5"
+              max="100"
+              step="0.5"
+              required
+              defaultValue={value.anomalyMultiplier}
+            />
+          </label>
+          <label>
+            最低金额 <small>（今日消费低于此值不提醒）</small>
+            <input
+              name="anomalyMinCost"
+              type="number"
+              min="0"
+              step="0.01"
+              required
+              defaultValue={value.anomalyMinCost}
+            />
+          </label>
+        </div>
         <ErrorBox error={error} />
         <div className="form-actions">
           <button className="primary" disabled={busy}>
@@ -218,7 +262,7 @@ export function NotificationsPage() {
     <>
       <PageHeader
         title="告警与日报"
-        subtitle="通过飞书自建应用的机器人推送低余额告警，并每日自动发送消费报告。"
+        subtitle="通过飞书自建应用的机器人推送低余额和用量异常告警，并每日自动发送消费报告。"
       />
       <Retry error={resource.error} reload={resource.reload} />
       {resource.loading && !resource.data ? (
@@ -232,7 +276,10 @@ export function NotificationsPage() {
                 String(resource.data.enabled) +
                 resource.data.appId +
                 resource.data.chatId +
-                resource.data.dailyTime
+                resource.data.dailyTime +
+                String(resource.data.anomalyEnabled) +
+                resource.data.anomalyMultiplier +
+                resource.data.anomalyMinCost
               }
               value={resource.data}
               busy={mutation.busy}
@@ -314,6 +361,8 @@ export function NotificationsPage() {
                           alert: '低余额告警',
                           balance: '低余额告警',
                           sync_error: '官方同步失败',
+                          upstream_changed: '官方接口变更',
+                          anomaly: '用量异常',
                           sync_ok: '官方同步恢复',
                           portal_daily: '用户端 · 用量日报',
                           portal_balance: '用户端 · 余额预警',

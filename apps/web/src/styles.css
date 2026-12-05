@@ -2382,6 +2382,72 @@ tbody tr:hover {
   font-size: 12px;
 }
 
+/* ---------- period comparison, forecast, export, budget history ---------- */
+.usage-delta {
+  margin: 8px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+.usage-delta b {
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+.usage-delta.up b {
+  color: var(--warning);
+}
+.usage-delta.down b {
+  color: var(--success);
+}
+.forecast-line {
+  margin-top: 6px;
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.forecast-line.urgent {
+  color: var(--danger);
+}
+.usage-sub + .forecast-line {
+  margin-top: 8px;
+}
+.usage-chart-head {
+  flex-wrap: wrap;
+}
+.usage-chart-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.usage-export {
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  font-size: 12px;
+}
+.budget-history {
+  list-style: none;
+  margin: 0 0 4px;
+  padding: 0;
+  max-height: min(60vh, 480px);
+  overflow-y: auto;
+}
+.budget-history li {
+  display: grid;
+  gap: 4px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--divider);
+}
+.budget-history li:last-child {
+  border-bottom: 0;
+}
+.budget-history-note {
+  margin: 2px 0 0;
+  font-size: 13px;
+  color: var(--text-secondary);
+  overflow-wrap: anywhere;
+}
+
 /* ---------- grouped cost chart ---------- */
 .usage-group {
   background: var(--selected);

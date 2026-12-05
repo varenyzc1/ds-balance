@@ -1,4 +1,6 @@
-import { test, expect, type Page } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
+import { test, expect, type Download, type Page } from '@playwright/test';
+const downloaded = async (file: Download) => readFile((await file.path())!, 'utf8');
 async function login(page: Page, username: string, password: string, chart = true) {
   await page.goto('/admin');
   await page.getByLabel('用户名', { exact: true }).fill(username);
@@ -241,3 +243,90 @@ for (const [label, width, height] of [
     await expect(page.getByRole('heading', { name: '查看我的 Key 用量' })).toBeVisible();
     expect(errors).toEqual([]);
   });
+
+test('usage pages compare with the previous period, forecast budgets and export CSV', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await page.goto('/');
+  await page.getByLabel('API Key', { exact: true }).fill('sk-demo-key-0-for-preview-only');
+  await page.getByRole('button', { name: '查询用量' }).click();
+  await expect(page.locator('.recharts-bar-rectangle').first()).toBeVisible();
+  // Demo data covers the previous month, so every metric gets a comparison.
+  await expect(page.locator('.usage-metrics .usage-delta')).toHaveCount(3);
+  await expect(page.locator('.usage-metrics .usage-delta').first()).toContainText(
+    /^较(上月同期|前 \d+ 天|前一天|上月)/,
+  );
+  await expect(page.locator('.usage-hero .forecast-line')).toContainText(
+    /按近 7 天日均 ¥\d+\.\d{2}，预计还能用 \d+ 天/,
+  );
+  await expect(page.locator('.portal-budgets .forecast-line')).toHaveCount(1);
+
+  const byKey = page.waitForEvent('download');
+  await page.getByRole('button', { name: '导出 CSV' }).click();
+  const keyFile = await byKey;
+  expect(keyFile.suggestedFilename()).toMatch(
+    /^deepseek-usage-\d{4}-\d{2}-\d{2}_\d{4}-\d{2}-\d{2}-keys\.csv$/,
+  );
+  const keyCsv = await downloaded(keyFile);
+  const keyLines = keyCsv.replace(/^﻿/, '').trim().split('\r\n');
+  expect(keyLines[0]).toBe('日期,API Key,币种,消费金额,请求次数,Tokens');
+  expect(keyLines.length).toBeGreaterThan(1);
+  expect(keyLines[1]).toMatch(/^\d{4}-\d{2}-\d{2},日常编程,CNY,[\d.]+,\d+,\d+$/);
+
+  await page.getByRole('tab', { name: '调用类型' }).click();
+  const byModel = page.waitForEvent('download');
+  await page.getByRole('button', { name: '导出 CSV' }).click();
+  const modelCsv = await downloaded(await byModel);
+  expect(modelCsv.replace(/^﻿/, '').split('\r\n')[0]).toBe(
+    '日期,调用类型,币种,消费金额,请求次数,缓存命中输入 Tokens,缓存未命中输入 Tokens,输出 Tokens',
+  );
+
+  // Admin: the same comparison and export on the overview.
+  await login(page, 'admin', 'DemoAdmin2026!');
+  await expect(page.locator('.usage-metrics .usage-delta')).toHaveCount(3);
+  await expect(page.getByRole('button', { name: '导出 CSV' })).toBeEnabled();
+  expect(errors).toEqual([]);
+});
+
+test('admins see budget forecasts and history, and configure usage-anomaly alerts', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await login(page, 'admin', 'DemoAdmin2026!');
+  await page.goto('/admin/keys');
+  const row = page.getByRole('row').filter({ hasText: '团队公共额度' });
+  await expect(row.locator('.forecast-line')).toContainText(/预计还能用 \d+ 天|预算已用完/);
+
+  await row.getByRole('button', { name: '团队公共额度 的预算调整记录' }).click();
+  await expect(page.getByRole('heading', { name: '还没有调整记录' })).toBeVisible();
+  await page.getByRole('button', { name: '关闭', exact: true }).last().click();
+
+  await row.getByRole('button', { name: '编辑 团队公共额度' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByLabel(/^预算/).fill('180');
+  await dialog.getByLabel(/^调整说明/).fill('12 月追加 80 元');
+  await dialog.getByRole('button', { name: '保存 Key' }).click();
+  await expect(dialog).toHaveCount(0);
+  await row.getByRole('button', { name: '团队公共额度 的预算调整记录' }).click();
+  const history = page.locator('.budget-history li');
+  await expect(history).toHaveCount(1);
+  await expect(history.first()).toContainText('预算 ¥100.00 → ¥180.00');
+  await expect(history.first()).toContainText('12 月追加 80 元');
+  await expect(history.first()).toContainText('操作人 admin');
+  await noOverflow(page);
+  await page.getByRole('button', { name: '关闭', exact: true }).last().click();
+
+  await page.goto('/admin/notifications');
+  const anomaly = page.getByLabel(/用量异常提醒/);
+  await expect(anomaly).not.toBeChecked();
+  await expect(page.getByLabel('倍数阈值')).toHaveValue('3');
+  await page.getByLabel('倍数阈值').fill('4');
+  await page.getByLabel(/^最低金额/).fill('8');
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect(page.getByText('通知设置已保存')).toBeVisible();
+  await page.reload();
+  await expect(page.getByLabel('倍数阈值')).toHaveValue('4');
+  await expect(page.getByLabel(/^最低金额/)).toHaveValue('8');
+  expect(errors).toEqual([]);
+});

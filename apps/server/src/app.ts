@@ -9,6 +9,7 @@ import { db, audit, transaction, getSetting, setSetting, type UserRow, type Acco
 import { config } from './config.js';
 import {
   AppError,
+  amount,
   decrypt,
   encrypt,
   fingerprint,
@@ -32,7 +33,7 @@ import {
   getKey,
   keyRows,
   publicAccount,
-  publicKey,
+  publicKeys,
   usageForKeys,
   dateInZone,
   addDays,
@@ -52,9 +53,15 @@ import {
   listFeishuChats,
   sendTestNotification,
   sendDailyReport,
-  checkBalanceAlerts,
+  checkAdminAlerts,
 } from './notifications.js';
-import type { AppSettings, OfficialKey, OfficialKeyUsage, OfficialUsageResponse } from '@ds-balance/shared';
+import type {
+  AppSettings,
+  BudgetChange,
+  OfficialKey,
+  OfficialKeyUsage,
+  OfficialUsageResponse,
+} from '@ds-balance/shared';
 export const defaultSettings: AppSettings = { syncIntervalMinutes: 15, retentionDays: 365 };
 const username = z
   .string()
@@ -85,7 +92,29 @@ const keyInput = z.object({
   budget,
   alertThreshold: budget.optional(),
   enabled: z.boolean().optional(),
+  budgetNote: z.string().trim().max(200).optional(),
 });
+/** Appends to a key's budget history when its budget or alert threshold changed (or it was created). */
+function recordBudgetChange(
+  keyId: string,
+  actor: string,
+  before: { budget: number; threshold: number } | null,
+  after: { budget: number; threshold: number },
+  note = '',
+): void {
+  if (before && before.budget === after.budget && before.threshold === after.threshold) return;
+  db.prepare('INSERT INTO budget_changes VALUES (?,?,?,?,?,?,?,?,?)').run(
+    randomUUID(),
+    keyId,
+    actor,
+    before?.budget ?? null,
+    after.budget,
+    before?.threshold ?? null,
+    after.threshold,
+    note,
+    new Date().toISOString(),
+  );
+}
 function verifyOwner(id: string | null | undefined): void {
   if (id && !db.prepare('SELECT id FROM users WHERE id=?').get(id))
     throw new AppError(400, '指定的用户不存在');
@@ -212,7 +241,7 @@ export function createApp() {
     const accounts = (
       db.prepare('SELECT * FROM accounts ORDER BY created_at DESC').all() as unknown as AccountRow[]
     ).map(publicAccount);
-    const keys = keyRows().map(publicKey);
+    const keys = publicKeys(keyRows());
     const syncs = keys
       .map((k) => k.lastSyncAt)
       .filter((s): s is string => !!s)
@@ -428,39 +457,69 @@ export function createApp() {
   });
   api.post('/admin/accounts/:id/sync', async (req, res) => {
     const result = await syncAccount(req.params.id as string);
-    await checkBalanceAlerts().catch(() => {});
+    await checkAdminAlerts();
     audit(req.currentUser!.username, 'sync_account', result.message);
     res.json(result);
   });
   api.post('/admin/sync', async (req, res) => {
     const result = await syncAll();
-    await checkBalanceAlerts().catch(() => {});
+    await checkAdminAlerts();
     res.json(result);
   });
-  api.get('/admin/keys', (_req, res) => res.json(keyRows().map(publicKey)));
+  api.get('/admin/keys', (_req, res) => res.json(publicKeys(keyRows())));
+  api.get('/admin/keys/:id/budget-history', (req, res) => {
+    const key = getKey(req.params.id as string);
+    const rows = db
+      .prepare('SELECT * FROM budget_changes WHERE key_id=? ORDER BY created_at DESC LIMIT 200')
+      .all(key.id) as {
+      id: string;
+      actor: string;
+      old_budget: number | null;
+      new_budget: number;
+      old_threshold: number | null;
+      new_threshold: number;
+      note: string;
+      created_at: string;
+    }[];
+    const history: BudgetChange[] = rows.map((row) => ({
+      id: row.id,
+      actor: row.actor,
+      oldBudget: row.old_budget === null ? null : amount(row.old_budget),
+      newBudget: amount(row.new_budget),
+      oldThreshold: row.old_threshold === null ? null : amount(row.old_threshold),
+      newThreshold: amount(row.new_threshold),
+      note: row.note,
+      createdAt: row.created_at,
+    }));
+    res.json(history);
+  });
   api.post('/admin/keys', (req, res) => {
     const input = keyInput.parse(req.body);
     getAccount(input.accountId);
     if (isSyncing(input.accountId)) throw new AppError(409, '请等待账号同步结束后添加 key');
     verifyOwner(input.ownerId);
     const id = randomUUID();
-    db.prepare(
-      `INSERT INTO api_keys (id,account_id,name,official_key_name,key_hash,masked_key,owner_id,budget,enabled,alert_threshold,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-    ).run(
-      id,
-      input.accountId,
-      input.name,
-      input.officialKeyName,
-      input.apiKey ? fingerprint(input.apiKey) : null,
-      input.apiKey ? maskKey(input.apiKey) : '未提供完整 key',
-      input.ownerId || null,
-      money(input.budget),
-      input.enabled === false ? 0 : 1,
-      money(input.alertThreshold ?? 10),
-      new Date().toISOString(),
-    );
+    const limits = { budget: money(input.budget), threshold: money(input.alertThreshold ?? 10) };
+    transaction(() => {
+      db.prepare(
+        `INSERT INTO api_keys (id,account_id,name,official_key_name,key_hash,masked_key,owner_id,budget,enabled,alert_threshold,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+      ).run(
+        id,
+        input.accountId,
+        input.name,
+        input.officialKeyName,
+        input.apiKey ? fingerprint(input.apiKey) : null,
+        input.apiKey ? maskKey(input.apiKey) : '未提供完整 key',
+        input.ownerId || null,
+        limits.budget,
+        input.enabled === false ? 0 : 1,
+        limits.threshold,
+        new Date().toISOString(),
+      );
+      recordBudgetChange(id, req.currentUser!.username, null, limits, input.budgetNote);
+    });
     audit(req.currentUser!.username, 'create_key', input.name);
-    res.status(201).json(publicKey(getKey(id)));
+    res.status(201).json(publicKeys([getKey(id)])[0]);
   });
   api.patch('/admin/keys/:id', (req, res) => {
     const key = getKey(req.params.id as string);
@@ -475,6 +534,10 @@ export function createApp() {
       db.prepare('SELECT key_id FROM usage_daily WHERE key_id=? LIMIT 1').get(key.id)
     )
       throw new AppError(409, '该 key 已有消费账本，不能更改官方名称。请保留旧账本并为新名称另建记录');
+    const limits = {
+      budget: input.budget === undefined ? key.budget : money(input.budget),
+      threshold: input.alertThreshold === undefined ? key.alert_threshold : money(input.alertThreshold),
+    };
     transaction(() => {
       db.prepare(
         'UPDATE api_keys SET name=?,official_key_name=?,key_hash=?,masked_key=?,owner_id=?,budget=?,enabled=?,alert_threshold=?,last_alert_at=NULL WHERE id=?',
@@ -484,10 +547,17 @@ export function createApp() {
         input.apiKey ? fingerprint(input.apiKey) : key.key_hash,
         input.apiKey ? maskKey(input.apiKey) : key.masked_key,
         input.ownerId === undefined ? key.owner_id : input.ownerId,
-        input.budget === undefined ? key.budget : money(input.budget),
+        limits.budget,
         input.enabled === undefined ? key.enabled : Number(input.enabled),
-        input.alertThreshold === undefined ? key.alert_threshold : money(input.alertThreshold),
+        limits.threshold,
         key.id,
+      );
+      recordBudgetChange(
+        key.id,
+        req.currentUser!.username,
+        { budget: key.budget, threshold: key.alert_threshold },
+        limits,
+        input.budgetNote,
       );
       if (input.officialKeyName && input.officialKeyName !== key.official_key_name) {
         db.prepare('DELETE FROM usage_daily WHERE key_id=?').run(key.id);
@@ -496,7 +566,7 @@ export function createApp() {
       }
     });
     audit(req.currentUser!.username, 'update_key', key.name);
-    res.json(publicKey(getKey(key.id)));
+    res.json(publicKeys([getKey(key.id)])[0]);
   });
   api.delete('/admin/keys/:id', (req, res) => {
     const key = getKey(req.params.id as string);
@@ -555,6 +625,9 @@ export function createApp() {
         dailyEnabled: z.boolean(),
         dailyTime: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/),
         timezone: z.string().max(80),
+        anomalyEnabled: z.boolean().optional(),
+        anomalyMultiplier: z.number().finite().min(1.5).max(100).optional(),
+        anomalyMinCost: z.number().finite().min(0).max(1_000_000).optional(),
       })
       .parse(req.body);
     res.json(updateNotifications(input));

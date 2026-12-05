@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { ChevronDown } from 'lucide-react';
+import type { KeyForecast, PreviousPeriod } from '@ds-balance/shared';
+import { money, number } from './api';
 export function WhaleMark() {
   return (
     <svg className="whale" viewBox="0 0 24 24" aria-hidden="true">
@@ -111,6 +113,110 @@ export function Progress({ used, budget }: { used: number; budget: number }) {
   return (
     <div className={`progress ${percent >= 90 ? 'danger' : ''}`}>
       <span style={{ width: `${percent}%` }} />
+    </div>
+  );
+}
+
+/** 「较上月同期 ↑ 12.5%」 under a metric; nothing while loading or without a comparable window. */
+export function PeriodDelta({
+  current,
+  previous,
+  pick,
+  currency,
+  loading,
+}: {
+  current: number;
+  previous: PreviousPeriod | undefined;
+  pick: (period: PreviousPeriod) => number;
+  currency?: string;
+  loading?: boolean;
+}) {
+  if (loading || !previous) return null;
+  const before = pick(previous);
+  const format = (value: number) => (currency ? money(value, currency) : number(value));
+  const title = `${previous.label}（${previous.from} ~ ${previous.to}）：${format(before)}`;
+  if (!previous.complete && before === 0)
+    return (
+      <p className="usage-delta" title={title}>
+        {previous.label}不在记账范围内
+      </p>
+    );
+  let text: string;
+  let tone: 'up' | 'down' | 'flat';
+  if (before === 0) {
+    text = current > 0 ? '新增' : '持平';
+    tone = current > 0 ? 'up' : 'flat';
+  } else {
+    const change = ((current - before) / before) * 100;
+    const shown = Math.abs(change) >= 100 ? Math.round(Math.abs(change)) : Math.abs(change).toFixed(1);
+    tone = Math.abs(change) < 0.05 ? 'flat' : change > 0 ? 'up' : 'down';
+    text = tone === 'flat' ? '持平' : `${tone === 'up' ? '↑' : '↓'} ${shown}%`;
+  }
+  return (
+    <p className={`usage-delta ${tone}`} title={title}>
+      较{previous.label} <b>{text}</b>
+    </p>
+  );
+}
+const shortDate = (day: string) => `${Number(day.slice(5, 7))} 月 ${Number(day.slice(8, 10))} 日`;
+/**
+ * Several keys' budgets as one pool: the money still left on keys that have some, against those keys'
+ * combined pace. Keys already over budget are counted separately so they cannot offset the others.
+ */
+export function combineForecasts(
+  keys: { remaining: number; forecast: KeyForecast | null }[],
+  today: string,
+): { forecast: KeyForecast | null; exhausted: number } {
+  const budgeted = keys.filter((k) => k.forecast);
+  const running = budgeted.filter((k) => k.forecast!.daysLeft !== 0);
+  const exhausted = budgeted.length - running.length;
+  if (!running.length)
+    return {
+      forecast: exhausted ? { dailyAverage: 0, days: 0, daysLeft: 0, exhaustDate: null } : null,
+      exhausted: 0,
+    };
+  const remaining = running.reduce((n, k) => n + k.remaining, 0);
+  const dailyAverage = running.reduce((n, k) => n + k.forecast!.dailyAverage, 0);
+  const days = Math.max(...running.map((k) => k.forecast!.days));
+  const daysLeft = dailyAverage > 0 ? Math.floor(remaining / dailyAverage) : null;
+  const exhaust = daysLeft ? new Date(Date.parse(`${today}T00:00:00Z`) + daysLeft * 86_400_000) : null;
+  return {
+    forecast: { dailyAverage, days, daysLeft, exhaustDate: exhaust?.toISOString().slice(0, 10) ?? null },
+    exhausted,
+  };
+}
+/** 「按近 7 天日均 ¥2.00，预计还能用 36 天（1 月 11 日前后用完）」 */
+export function forecastText(forecast: KeyForecast | null, currency: string): string | null {
+  if (!forecast) return null;
+  if (forecast.daysLeft === 0) return '预算已用完';
+  if (forecast.daysLeft === null)
+    return forecast.days ? `近 ${forecast.days} 天没有消费，暂无法预估` : '今天开始记账，明天起可预估';
+  const average = new Intl.NumberFormat('zh-CN', {
+    style: 'currency',
+    currency,
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  }).format(forecast.dailyAverage);
+  const pace = `按近 ${forecast.days} 天日均 ${average}`;
+  if (forecast.daysLeft > 365) return `${pace}，一年以上用不完`;
+  return `${pace}，预计还能用 ${forecast.daysLeft} 天（${shortDate(forecast.exhaustDate!)}前后用完）`;
+}
+export function ForecastLine({
+  forecast,
+  currency,
+  exhausted = 0,
+}: {
+  forecast: KeyForecast | null;
+  currency: string;
+  /** Keys left out of a combined forecast because their budget is used up. */
+  exhausted?: number;
+}) {
+  const text = forecastText(forecast, currency);
+  if (!text) return null;
+  const urgent = exhausted > 0 || (forecast!.daysLeft !== null && forecast!.daysLeft <= 7);
+  return (
+    <div className={`forecast-line ${urgent ? 'urgent' : ''}`}>
+      {exhausted > 0 ? `其余 Key ${text}；另有 ${exhausted} 个 Key 预算已用完` : text}
     </div>
   );
 }

@@ -65,8 +65,22 @@ const DAY = 86_400_000;
 const USAGE_CHUNK_DAYS = 31;
 const BEIJING_OFFSET = 28_800;
 
-function fail(message: string): never {
-  throw new Error(message);
+export type DeepSeekErrorKind = 'auth' | 'schema' | 'network' | 'other';
+/**
+ * kind tells the admin what to do: auth → log in again; schema → the response no longer matches what
+ * this version understands (upstream changed, upgrade DeepSeek Balance); network → retried by itself.
+ * Unrecognised shapes default to schema: every parser here fails closed on anything unexpected.
+ */
+export class DeepSeekError extends Error {
+  constructor(
+    message: string,
+    public kind: DeepSeekErrorKind = 'schema',
+  ) {
+    super(message);
+  }
+}
+function fail(message: string, kind?: DeepSeekErrorKind): never {
+  throw new DeepSeekError(message, kind);
 }
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) fail('DeepSeek 响应结构不支持');
@@ -78,7 +92,7 @@ function text(value: unknown): string {
 }
 function secret(value: string | undefined, label: string): string {
   if (typeof value !== 'string' || !value.trim() || value.length > 4096 || /[\r\n]/.test(value))
-    fail(`缺少或无效的 ${label}`);
+    fail(`缺少或无效的 ${label}`, 'auth');
   return value.trim();
 }
 function numeric(value: unknown, integer = false, allowNegative = false): number {
@@ -130,7 +144,8 @@ async function request(
 ): Promise<Buffer> {
   // All callers supply constant paths; redirects must never carry credentials to another origin.
   const url = new URL(path, publicApi ? 'https://api.deepseek.com' : PLATFORM);
-  if (url.origin !== (publicApi ? 'https://api.deepseek.com' : PLATFORM)) fail('DeepSeek 请求地址无效');
+  if (url.origin !== (publicApi ? 'https://api.deepseek.com' : PLATFORM))
+    fail('DeepSeek 请求地址无效', 'other');
   try {
     const response = await fetch(url, {
       method: body || wire ? 'POST' : 'GET',
@@ -156,8 +171,9 @@ async function request(
           publicApi
             ? 'DeepSeek 凭据无效或过期；公开余额只接受 sk- 开头的 API Key，登录密码不能填在这里'
             : 'DeepSeek 凭据无效或过期；平台接口需要 userToken',
+          'auth',
         );
-      fail(`DeepSeek 接口 HTTP ${response.status}`);
+      fail(`DeepSeek 接口 HTTP ${response.status}`, httpKind(response.status));
     }
     const limit = path.includes('/usage/by_api_key/') ? MAX_USAGE_BYTES : MAX_JSON_BYTES;
     if (Number(response.headers.get('content-length')) > limit) {
@@ -186,8 +202,12 @@ async function request(
   } catch (error) {
     // Never expose fetch errors, response bodies, credentials or password payloads.
     if (error instanceof Error && error.message.startsWith('DeepSeek ')) throw error;
-    fail('DeepSeek 网络请求失败或超时');
+    fail('DeepSeek 网络请求失败或超时', 'network');
   }
+}
+/** 429 and 5xx are transient; other statuses (404, 410, 422…) usually mean the route or contract changed. */
+function httpKind(status: number): DeepSeekErrorKind {
+  return status === 429 || status >= 500 ? 'network' : 'schema';
 }
 function json(buffer: Buffer): Record<string, unknown> {
   try {
@@ -197,10 +217,10 @@ function json(buffer: Buffer): Record<string, unknown> {
   }
 }
 function business(response: Record<string, unknown>): unknown {
-  if (response.code !== 0) fail('DeepSeek 平台接口拒绝请求；请检查 userToken 或重新登录');
+  if (response.code !== 0) fail('DeepSeek 平台接口拒绝请求；请检查 userToken 或重新登录', 'auth');
   const data = object(response.data);
   if (data.biz_code !== undefined && data.biz_code !== 0)
-    fail('DeepSeek 平台接口拒绝请求；请检查 userToken 或重新登录');
+    fail('DeepSeek 平台接口拒绝请求；请检查 userToken 或重新登录', 'auth');
   if (!('biz_data' in data)) fail('DeepSeek 私有接口响应结构不支持');
   return data.biz_data;
 }
@@ -223,7 +243,7 @@ async function fetchApiBalance(creds: DeepSeekCredentials): Promise<BalanceResul
     : infos.length === 1
       ? infos[0]
       : undefined;
-  if (!chosen) fail('DeepSeek 余额币种不明确或没有所选币种');
+  if (!chosen) fail('DeepSeek 余额币种不明确或没有所选币种', 'other');
   return {
     currency: currency(chosen.currency),
     balance: numeric(chosen.total_balance, false, true),
@@ -239,7 +259,7 @@ async function fetchTokenBalance(creds: DeepSeekCredentials): Promise<BalanceRes
   const bonus = wallets(biz.bonus_wallets, '赠送钱包');
   const units = new Set([...normal, ...bonus].map((row) => currency(row.currency)));
   const unit = creds.currency ? currency(creds.currency) : units.size === 1 ? [...units][0] : undefined;
-  if (!unit || (units.size > 0 && !units.has(unit))) fail('DeepSeek 余额币种不明确或没有所选币种');
+  if (!unit || (units.size > 0 && !units.has(unit))) fail('DeepSeek 余额币种不明确或没有所选币种', 'other');
   const grantedBalance = sumWallets(bonus, unit);
   const toppedUpBalance = sumWallets(normal, unit);
   return { currency: unit, balance: grantedBalance + toppedUpBalance, grantedBalance, toppedUpBalance };
@@ -248,7 +268,7 @@ export async function fetchBalance(creds: DeepSeekCredentials): Promise<BalanceR
   // The usage page reads wallets from the platform summary. Do not send a login session to the public API.
   if (creds.userToken?.trim()) return fetchTokenBalance(creds);
   if (creds.apiKey?.trim()) return fetchApiBalance(creds);
-  fail('缺少或无效的 userToken');
+  fail('缺少或无效的 userToken', 'auth');
 }
 
 function unixIso(value: unknown): string | null {
@@ -531,7 +551,7 @@ function costSlices(
   const chosen = blocks.filter((block) => currency(block.currency) === unit);
   if (!chosen.length) {
     if (!blocks.length) return [];
-    fail('DeepSeek 费用币种与账号币种不一致');
+    fail('DeepSeek 费用币种与账号币种不一致', 'other');
   }
   return chosen.flatMap((block) => {
     const model = seriesSlices(block.series, from, to, startSec, endSec, (bucket) => ({
@@ -553,7 +573,7 @@ function currencyOf(preferred: string | undefined, biz: unknown): string {
   const units = [...new Set(data.data.map((value) => currency(object(value).currency)))];
   if (preferred) {
     const unit = currency(preferred);
-    if (units.length && !units.includes(unit)) fail('DeepSeek 费用币种与账号币种不一致');
+    if (units.length && !units.includes(unit)) fail('DeepSeek 费用币种与账号币种不一致', 'other');
     return unit;
   }
   if (units.length === 1) return units[0]!;
@@ -649,7 +669,7 @@ export async function verifyApiKey(apiKey: string): Promise<boolean> {
   await response.body?.cancel();
   if (response.ok) return true;
   if (response.status === 401 || response.status === 403) return false;
-  fail(`DeepSeek 接口 HTTP ${response.status}`);
+  fail(`DeepSeek 接口 HTTP ${response.status}`, httpKind(response.status));
 }
 /** The official key list's redaction: first 6 and last 4 characters, as stored for imported keys. */
 export const officialMask = (apiKey: string): string =>

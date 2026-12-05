@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { db, getSetting, setSetting } from './db.js';
-import { decrypt, encrypt, AppError, amount } from './security.js';
+import { decrypt, encrypt, AppError, amount, money } from './security.js';
 import { keyRows, dateInZone, addDays } from './queries.js';
-import type { NotificationSettings } from '@ds-balance/shared';
+import type { NotificationSettings, SyncErrorKind } from '@ds-balance/shared';
 import {
   buildCard,
   cardSummary,
@@ -28,6 +28,9 @@ export interface StoredNotifications {
   dailyEnabled: boolean;
   dailyTime: string;
   timezone: string;
+  anomalyEnabled: boolean;
+  anomalyMultiplier: number;
+  anomalyMinCost: number;
   lastDailyDate: string | null;
   lastNotificationAt: string | null;
   lastError: string | null;
@@ -42,6 +45,9 @@ const defaults: StoredNotifications = {
   dailyEnabled: false,
   dailyTime: '09:00',
   timezone: 'Asia/Shanghai',
+  anomalyEnabled: false,
+  anomalyMultiplier: 3,
+  anomalyMinCost: 5,
   lastDailyDate: null,
   lastNotificationAt: null,
   lastError: null,
@@ -60,6 +66,9 @@ export const storedNotifications = (): StoredNotifications => {
     dailyEnabled: merged.dailyEnabled,
     dailyTime: merged.dailyTime,
     timezone: merged.timezone,
+    anomalyEnabled: merged.anomalyEnabled === true,
+    anomalyMultiplier: merged.anomalyMultiplier,
+    anomalyMinCost: merged.anomalyMinCost,
     lastDailyDate: merged.lastDailyDate,
     lastNotificationAt: merged.lastNotificationAt,
     lastError: merged.lastError,
@@ -224,6 +233,9 @@ export function updateNotifications(input: {
   dailyEnabled: boolean;
   dailyTime: string;
   timezone: string;
+  anomalyEnabled?: boolean;
+  anomalyMultiplier?: number;
+  anomalyMinCost?: number;
 }): NotificationSettings {
   const previous = storedNotifications();
   const domain = input.domain ?? previous.domain;
@@ -255,6 +267,9 @@ export function updateNotifications(input: {
     dailyEnabled: input.dailyEnabled,
     dailyTime: input.dailyTime,
     timezone: input.timezone,
+    anomalyEnabled: input.anomalyEnabled ?? previous.anomalyEnabled,
+    anomalyMultiplier: input.anomalyMultiplier ?? previous.anomalyMultiplier,
+    anomalyMinCost: input.anomalyMinCost ?? previous.anomalyMinCost,
   };
   setSetting('notifications', next);
   return publicNotifications();
@@ -319,7 +334,40 @@ export function sendTestNotification(): Promise<void> {
   });
 }
 const SYNC_ALERT_INTERVAL = 12 * 3600000;
-const syncAlertState = () => getSetting<Record<string, string>>('sync_alerts', {});
+/** Last reported failure per account; older versions stored only the time as a string. */
+type SyncAlert = { at: string; kind: SyncErrorKind };
+const syncAlertState = (): Record<string, SyncAlert> =>
+  Object.fromEntries(
+    Object.entries(getSetting<Record<string, string | SyncAlert>>('sync_alerts', {})).map(([id, value]) => [
+      id,
+      typeof value === 'string' ? { at: value, kind: 'other' } : value,
+    ]),
+  );
+const syncFailureCards: Record<SyncErrorKind, { title: string; template: 'red' | 'orange'; intro: string }> =
+  {
+    auth: {
+      title: '⚠️ 官方登录已失效',
+      template: 'red',
+      intro: '官方登录 Token 可能已过期或被拒绝。请在管理端「官方账号」编辑该账号，重新登录后保存。',
+    },
+    schema: {
+      title: '🧩 DeepSeek 接口可能已调整',
+      template: 'orange',
+      intro:
+        'DeepSeek 返回的数据和本程序预期的格式不一致，为避免记错账，同步已暂停。重新登录一般无法解决：请把 DeepSeek Balance 升级到最新版本；如果已经是最新版本，请到项目仓库提交 Issue 并附上错误信息。',
+    },
+    network: {
+      title: '⚠️ 暂时无法连接 DeepSeek',
+      template: 'orange',
+      intro:
+        'DeepSeek 暂时无法访问、限流或出错，系统会按同步周期自动重试。如果长时间未恢复，请检查服务器网络。',
+    },
+    other: {
+      title: '⚠️ 官方账号同步失败',
+      template: 'red',
+      intro: '无法从 DeepSeek 拉取最新余额和用量，成员看到的仍是上次同步的数据。',
+    },
+  };
 /** Whether admin alerts are switched on and the Feishu app is fully configured. */
 function alertsReady(): boolean {
   const settings = storedNotifications();
@@ -332,25 +380,25 @@ function alertsReady(): boolean {
 export async function notifySyncFailure(
   account: { id: string; name: string },
   message: string,
+  kind: SyncErrorKind = 'other',
 ): Promise<void> {
   if (!alertsReady()) return;
   const state = syncAlertState();
   const last = state[account.id];
-  if (last && Date.now() - Date.parse(last) < SYNC_ALERT_INTERVAL) return;
-  setSetting('sync_alerts', { ...state, [account.id]: new Date().toISOString() });
-  const tokenProblem = /Token|凭据|登录|401|403/.test(message);
+  // A different kind of failure (e.g. token renewed but the interface changed) is news: report it at once.
+  if (last && last.kind === kind && Date.now() - Date.parse(last.at) < SYNC_ALERT_INTERVAL) return;
+  setSetting('sync_alerts', { ...state, [account.id]: { at: new Date().toISOString(), kind } });
+  const card = syncFailureCards[kind];
   const link = pageUrl('admin');
-  await sendNotification('sync_error', {
-    title: `⚠️ 官方账号同步失败 · ${account.name}`,
-    template: 'red',
-    intro: tokenProblem
-      ? '官方登录 Token 可能已过期。请在管理端「官方账号」编辑该账号，重新登录后保存。'
-      : '无法从 DeepSeek 拉取最新余额和用量，成员看到的仍是上次同步的数据。',
+  await sendNotification(kind === 'schema' ? 'upstream_changed' : 'sync_error', {
+    title: `${card.title} · ${account.name}`,
+    template: card.template,
+    intro: card.intro,
     stats: [
       { label: '官方账号', value: `**${cardMd(account.name)}**` },
       { label: '错误', value: color(cardMd(message.slice(0, 200)), 'red') },
     ],
-    notes: ['12 小时内同一账号不重复提醒；恢复同步后会再通知一次。'],
+    notes: ['同一账号同类错误 12 小时内不重复提醒；恢复同步后会再通知一次。'],
     ...(link ? { link: { text: '处理官方账号', url: link.replace(/overview$/, 'accounts') } } : {}),
   }).catch(() => {});
 }
@@ -366,6 +414,85 @@ export async function notifySyncRecovered(account: { id: string; name: string })
     template: 'green',
     intro: '余额和用量已重新同步，成员看到的数据已更新。',
   }).catch(() => {});
+}
+/** Balance and usage-anomaly alerts for the admin group, after a sync. Never throws. */
+export async function checkAdminAlerts(): Promise<void> {
+  await checkBalanceAlerts().catch(() => {});
+  await checkUsageAnomalies().catch(() => {});
+}
+const ANOMALY_BASELINE_DAYS = 7;
+let checkingAnomalies = false;
+/**
+ * Flags monitored keys whose spending today has reached anomalyMultiplier × their average over the
+ * previous complete days (inside the accounting period), and at least anomalyMinCost. A key without
+ * earlier spending is flagged once it reaches anomalyMinCost. Each key at most once per day.
+ */
+export async function checkUsageAnomalies(today = dateInZone()): Promise<void> {
+  const settings = storedNotifications();
+  if (checkingAnomalies || !settings.anomalyEnabled || !alertsReady()) return;
+  checkingAnomalies = true;
+  try {
+    const keys = keyRows().filter((k) => k.enabled && k.last_sync_at && k.tracking_from <= today);
+    if (!keys.length) return;
+    const from = addDays(today, -ANOMALY_BASELINE_DAYS);
+    const rows = db
+      .prepare(
+        `SELECT key_id,date,cost FROM usage_daily WHERE date>=? AND date<=? AND key_id IN (${keys.map(() => '?').join(',')})`,
+      )
+      .all(from, today, ...keys.map((k) => k.id)) as { key_id: string; date: string; cost: number }[];
+    const state = Object.fromEntries(
+      Object.entries(getSetting<Record<string, string>>('anomaly_alerts', {})).filter(
+        ([, day]) => day === today,
+      ),
+    );
+    const flagged = keys
+      .map((key) => {
+        const own = rows.filter((r) => r.key_id === key.id);
+        const todayCost = own.find((r) => r.date === today)?.cost ?? 0;
+        const start = key.tracking_from > from ? key.tracking_from : from;
+        const days = Math.max(0, Math.round((Date.parse(today) - Date.parse(start)) / 86400000));
+        const baseline = days ? own.filter((r) => r.date < today).reduce((n, r) => n + r.cost, 0) / days : 0;
+        const limit = Math.max(baseline * settings.anomalyMultiplier, money(settings.anomalyMinCost));
+        return { key, todayCost, baseline, flagged: todayCost > 0 && todayCost >= limit };
+      })
+      .filter((item) => item.flagged && state[item.key.id] !== today)
+      .sort((a, b) => b.todayCost - a.todayCost);
+    if (!flagged.length) return;
+    const link = pageUrl('admin');
+    for (let start = 0; start < flagged.length; start += 20) {
+      const batch = flagged.slice(start, start + 20);
+      await sendNotification('anomaly', {
+        title: `📈 用量异常 · ${batch.length} 个 Key 今日消费突增`,
+        template: 'orange',
+        intro: `以下 Key 今日消费已达到近 ${ANOMALY_BASELINE_DAYS} 天日均的 ${settings.anomalyMultiplier} 倍以上，请确认是否为正常使用，必要时在 DeepSeek 平台停用 Key。`,
+        items: batch.map(({ key, todayCost, baseline }) => ({
+          title: key.name,
+          subtitle: `${key.owner_name || '未分配'} · ${key.masked_key}`,
+          fields: [
+            { label: '今日消费', value: color(`**${cardMoney(amount(todayCost), key.currency)}**`, 'red') },
+            {
+              label: `近 ${ANOMALY_BASELINE_DAYS} 天日均`,
+              value: baseline > 0 ? cardMoney(amount(Math.round(baseline)), key.currency) : '此前无消费',
+            },
+            {
+              label: '倍数',
+              value: baseline > 0 ? `${(todayCost / baseline).toFixed(1)} 倍` : '—',
+            },
+            {
+              label: '剩余额度',
+              value: remainingText(amount(key.budget - key.used), amount(key.budget), key.currency),
+            },
+          ],
+        })),
+        notes: [`今日为北京时间 ${today}，金额为截至最近一次同步的数据。同一 Key 每天最多提醒一次。`],
+        ...(link ? { link: { text: '查看用量详情', url: link } } : {}),
+      });
+      for (const { key } of batch) state[key.id] = today;
+      setSetting('anomaly_alerts', state);
+    }
+  } finally {
+    checkingAnomalies = false;
+  }
 }
 let checkingAlerts = false;
 export async function checkBalanceAlerts(): Promise<void> {

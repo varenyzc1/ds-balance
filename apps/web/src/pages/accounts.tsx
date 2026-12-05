@@ -14,6 +14,8 @@ import {
   useMutation,
   todayShanghai,
   earliestTracking,
+  syncErrorLabel,
+  syncErrorText,
 } from './common';
 function OfficialKeyUsagePanel({ account, refreshKey }: { account: Account; refreshKey: string | null }) {
   const [days, setDays] = useState(30);
@@ -176,7 +178,7 @@ export function AccountsPage() {
                         ? '同步正常'
                         : a.syncStatus === 'never'
                           ? '待首次同步'
-                          : '同步异常'
+                          : syncErrorLabel[a.syncErrorKind ?? 'other']
                     }
                   />
                   <span className="small muted">{a.hasUserToken ? 'Token 已接入' : '未配置用户 Token'}</span>
@@ -185,7 +187,11 @@ export function AccountsPage() {
                   <span>记账起始日</span>
                   <span>{a.trackingFrom.slice(0, 10)}（北京时间）</span>
                 </div>
-                {a.syncError && <ErrorBox error={a.syncError} />}
+                {a.syncStatus === 'error' ? (
+                  <ErrorBox error={syncErrorText(a)} />
+                ) : (
+                  a.syncError && <ErrorBox error={a.syncError} />
+                )}
                 <div className="account-meta small muted">
                   <span>{a.maskedApiKey}</span>
                   <span>{dateTime(a.lastSyncAt)}</span>

@@ -56,7 +56,20 @@ CREATE TABLE IF NOT EXISTS notification_logs (
 CREATE TABLE IF NOT EXISTS audit_logs (
  id TEXT PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, detail TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS budget_changes (
+ id TEXT PRIMARY KEY, key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE, actor TEXT NOT NULL,
+ old_budget INTEGER, new_budget INTEGER NOT NULL, old_threshold INTEGER, new_threshold INTEGER NOT NULL,
+ note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_budget_changes_key ON budget_changes(key_id, created_at);
 `);
+// Columns added after the first release; CREATE TABLE IF NOT EXISTS leaves existing tables as they were.
+function addColumn(table: string, column: string, definition: string): void {
+  const columns = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+  if (!columns.some((c) => c.name === column))
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+}
+addColumn('accounts', 'sync_error_kind', 'TEXT');
 chmodSync(config.database, 0o600);
 export function getSetting<T>(key: string, fallback: T): T {
   const row = db.prepare('SELECT value FROM settings WHERE key=?').get(key) as { value: string } | undefined;
@@ -110,6 +123,7 @@ export interface AccountRow {
   last_sync_at: string | null;
   sync_status: 'never' | 'ok' | 'error';
   sync_error: string | null;
+  sync_error_kind: 'auth' | 'schema' | 'network' | 'other' | null;
   created_at: string;
 }
 export interface KeyRow {
