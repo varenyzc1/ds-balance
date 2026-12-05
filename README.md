@@ -1,6 +1,6 @@
 # DeepSeek Balance
 
-[![CI](https://github.com/varenyzc1/ds-balance/actions/workflows/ci.yml/badge.svg)](https://github.com/varenyzc1/ds-balance/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![CI](https://github.com/varenyzc1/ds-balance/actions/workflows/ci.yml/badge.svg)](https://github.com/varenyzc1/ds-balance/actions/workflows/ci.yml) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE) [![在线演示](https://img.shields.io/badge/%E5%9C%A8%E7%BA%BF%E6%BC%94%E7%A4%BA-GitHub%20Pages-4d6bfe.svg)](https://varenyzc1.github.io/ds-balance/)
 
 **给团队用的 DeepSeek API 预算与用量管理工具。** 管理员为每个 API Key 分配预算；成员打开网页、粘贴自己的 Key，就能看到用了多少、还剩多少，不用注册账号，也不用登录官方后台。额度不足或官方 Token 过期时，飞书机器人会自动提醒。
 
@@ -81,7 +81,7 @@ DeepSeek 官方的计费单位是**账号**：一个账号下的所有 API Key �
 
 ## 截图
 
-> 以下截图来自内置的演示模式，金额均为示例数据。可以用 `npm run screenshots` 重新生成。
+> 以下截图来自内置的演示模式，金额均为示例数据。可以用 `npm run screenshots` 重新生成。也可以直接打开[在线演示](https://varenyzc1.github.io/ds-balance/)亲手操作：页面底部的切换条可在用户端和管理端之间切换，还能一键恢复示例数据。
 
 ### 用户端
 
