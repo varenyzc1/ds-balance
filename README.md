@@ -162,7 +162,7 @@ NODE_ENV=production npm start
 
 - `server-setup.sh`：在服务器上以 root 运行一次，创建 `ds-balance` 用户、目录（程序 `/opt/ds-balance`，数据 `/var/lib/ds-balance`，配置 `/etc/ds-balance/server.env`），安装独立的 Node 22、systemd 服务和 nginx 入口，并把 CI 部署公钥绑定到部署命令上（这把密钥不能开终端、不能转发端口）。
 - `remote-deploy.sh`：每次部署时在服务器上执行。解压新版本、备份数据库、切换版本、健康检查，失败自动回滚；版本和备份各保留 5 份。
-- `.github/workflows/deploy.yml`：在 GitHub 上构建打包，通过 SSH 传给服务器。需要在仓库的 `production` 环境里配置 Secrets：`DEPLOY_HOST`、`DEPLOY_SSH_KEY`（部署私钥）、`DEPLOY_KNOWN_HOSTS`（`ssh-keyscan` 得到的服务器指纹），以及变量 `PUBLIC_URL`（部署后从外网检查一次）。
+- `.github/workflows/deploy.yml`：在 GitHub 上构建，将前端构建产物和服务端运行依赖打包后通过 SSH 上传。在仓库的 `production` 环境中配置三个 Secrets：`DEPLOY_HOST`（服务器 IP 或主机名）、`DEPLOY_SSH_KEY`（部署私钥）和 `DEPLOY_KNOWN_HOSTS`（核对指纹后的 SSH 主机公钥记录）。部署后从外网检查 `/health`，默认使用 HTTP 8080 端口，可以通过 Secret `DEPLOY_PUBLIC_PORT` 调整检查端口。
 
 脚本里的端口（nginx 对外 8080，应用 127.0.0.1:3110）和宝塔 nginx 路径按自己的服务器调整。
 
