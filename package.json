@@ -1,0 +1,29 @@
+{
+  "name": "ds-balance",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n server,admin,user -c blue,green,magenta \"npm run dev -w @ds-balance/server\" \"npm run dev -w @ds-balance/web\" \"npm run dev:portal -w @ds-balance/web\"",
+    "build": "npm run build -w @ds-balance/shared && npm run build -w @ds-balance/server && npm run build -w @ds-balance/web",
+    "typecheck": "npm run typecheck --workspaces --if-present",
+    "test": "npm run test -w @ds-balance/server",
+    "test:e2e": "playwright test",
+    "format": "prettier --write apps packages tests *.json *.ts *.md",
+    "start": "npm run start -w @ds-balance/server"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.2",
+    "@types/node": "^22.19.0",
+    "concurrently": "^9.2.1",
+    "prettier": "^3.10.2",
+    "typescript": "~5.9.3"
+  },
+  "engines": {
+    "node": ">=22.13.0"
+  }
+}

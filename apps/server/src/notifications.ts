@@ -1,0 +1,453 @@
+import { randomUUID } from 'node:crypto';
+import { db, getSetting, setSetting } from './db.js';
+import { decrypt, encrypt, AppError, amount } from './security.js';
+import { keyRows, dateInZone, addDays } from './queries.js';
+import type { NotificationSettings } from '@ds-balance/shared';
+import {
+  buildCard,
+  cardSummary,
+  color,
+  count,
+  money as cardMoney,
+  pageUrl,
+  remainingText,
+  usageBar,
+  type CardSpec,
+  type FeishuCard,
+} from './feishuCards.js';
+export type FeishuDomain = 'feishu' | 'lark';
+export interface StoredNotifications {
+  enabled: boolean;
+  domain: FeishuDomain;
+  appId: string;
+  /** Encrypted. */
+  appSecret: string;
+  chatId: string;
+  chatName: string;
+  dailyEnabled: boolean;
+  dailyTime: string;
+  timezone: string;
+  lastDailyDate: string | null;
+  lastNotificationAt: string | null;
+  lastError: string | null;
+}
+const defaults: StoredNotifications = {
+  enabled: false,
+  domain: 'feishu',
+  appId: '',
+  appSecret: '',
+  chatId: '',
+  chatName: '',
+  dailyEnabled: false,
+  dailyTime: '09:00',
+  timezone: 'Asia/Shanghai',
+  lastDailyDate: null,
+  lastNotificationAt: null,
+  lastError: null,
+};
+// Settings saved by the old webhook version carry extra fields; they are dropped on read.
+export const storedNotifications = (): StoredNotifications => {
+  const saved = getSetting<Partial<StoredNotifications>>('notifications', {});
+  const merged = { ...defaults, ...saved };
+  return {
+    enabled: merged.enabled,
+    domain: merged.domain === 'lark' ? 'lark' : 'feishu',
+    appId: merged.appId,
+    appSecret: merged.appSecret,
+    chatId: merged.chatId,
+    chatName: merged.chatName,
+    dailyEnabled: merged.dailyEnabled,
+    dailyTime: merged.dailyTime,
+    timezone: merged.timezone,
+    lastDailyDate: merged.lastDailyDate,
+    lastNotificationAt: merged.lastNotificationAt,
+    lastError: merged.lastError,
+  };
+};
+export function publicNotifications(): NotificationSettings {
+  const { appSecret, ...settings } = storedNotifications();
+  return { ...settings, hasAppSecret: !!appSecret };
+}
+const BASE: Record<FeishuDomain, string> = {
+  feishu: 'https://open.feishu.cn',
+  lark: 'https://open.larksuite.com',
+};
+const appIdPattern = /^cli_[a-zA-Z0-9]{8,64}$/;
+const chatIdPattern = /^oc_[a-zA-Z0-9]{8,64}$/;
+export function validateAppId(value: string): void {
+  if (!appIdPattern.test(value)) throw new AppError(400, 'App ID 格式不正确，应为 cli_ 开头');
+}
+export function validateChatId(value: string): void {
+  if (!chatIdPattern.test(value)) throw new AppError(400, '群 ID 格式不正确，应为 oc_ 开头的 chat_id');
+}
+export interface FeishuCredentials {
+  domain: FeishuDomain;
+  appId: string;
+  appSecret: string;
+}
+/** Feishu answers errors with HTTP 4xx plus {code,msg}; msg never contains our credentials. */
+async function feishu<T>(
+  creds: FeishuCredentials,
+  path: string,
+  init: { method?: string; token?: string; body?: unknown } = {},
+): Promise<T & { code: number; msg?: string }> {
+  let response: Response;
+  try {
+    response = await fetch(`${BASE[creds.domain]}${path}`, {
+      method: init.method ?? 'GET',
+      redirect: 'error',
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        ...(init.token ? { Authorization: `Bearer ${init.token}` } : {}),
+      },
+      body: init.body === undefined ? undefined : JSON.stringify(init.body),
+      signal: AbortSignal.timeout(15000),
+    });
+  } catch {
+    throw new FeishuError(-1, '无法连接飞书开放平台，请检查服务端网络');
+  }
+  const data = (await response.json().catch(() => null)) as (T & { code?: number; msg?: string }) | null;
+  if (!data || typeof data.code !== 'number') throw new FeishuError(-1, `飞书返回 HTTP ${response.status}`);
+  if (data.code !== 0) throw new FeishuError(data.code, explain(data.code, data.msg));
+  return data as T & { code: number; msg?: string };
+}
+class FeishuError extends Error {
+  constructor(
+    public code: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+function explain(code: number, msg = ''): string {
+  const hint: Record<number, string> = {
+    10003: 'App ID 或 App Secret 错误',
+    10014: 'App Secret 错误',
+    99991663: '访问凭证已失效',
+    99991672:
+      '应用缺少接口权限，请在飞书开放平台为应用开通 im:message:send_as_bot 和 im:chat:readonly 并发布版本',
+    99991679:
+      '应用缺少接口权限，请在飞书开放平台为应用开通 im:message:send_as_bot 和 im:chat:readonly 并发布版本',
+    230001: '群 ID 无效',
+    230002: '机器人不在该群，请先把应用机器人拉进群',
+    230006: '应用未开启机器人能力，请在飞书开放平台「添加应用能力」中启用机器人',
+    230013: '机器人对该群没有发言权限',
+  };
+  const text = msg.replace(/[\r\n]+/g, ' ').slice(0, 200);
+  return `飞书错误 ${code}：${hint[code] || text || '请求被拒绝'}`;
+}
+const tokens = new Map<string, { token: string; expiresAt: number }>();
+async function tenantToken(creds: FeishuCredentials, fresh = false): Promise<string> {
+  const cacheKey = `${creds.domain}:${creds.appId}:${creds.appSecret.length}`;
+  const cached = tokens.get(cacheKey);
+  if (!fresh && cached && cached.expiresAt - Date.now() > 5 * 60000) return cached.token;
+  const data = await feishu<{ tenant_access_token: string; expire: number }>(
+    creds,
+    '/open-apis/auth/v3/tenant_access_token/internal',
+    { method: 'POST', body: { app_id: creds.appId, app_secret: creds.appSecret } },
+  );
+  if (typeof data.tenant_access_token !== 'string' || !data.tenant_access_token)
+    throw new FeishuError(-1, '飞书未返回访问凭证');
+  tokens.set(cacheKey, {
+    token: data.tenant_access_token,
+    expiresAt: Date.now() + Math.max(60, Number(data.expire) || 0) * 1000,
+  });
+  return data.tenant_access_token;
+}
+/** Calls with a cached tenant token, refreshing it once if Feishu reports it expired. */
+async function withToken<T>(creds: FeishuCredentials, call: (token: string) => Promise<T>): Promise<T> {
+  try {
+    return await call(await tenantToken(creds));
+  } catch (error) {
+    if (error instanceof FeishuError && [99991661, 99991663, 99991668].includes(error.code))
+      return call(await tenantToken(creds, true));
+    throw error;
+  }
+}
+function savedCredentials(): FeishuCredentials {
+  const settings = storedNotifications();
+  if (!settings.appId || !settings.appSecret)
+    throw new AppError(400, '尚未配置飞书应用 App ID 和 App Secret');
+  return { domain: settings.domain, appId: settings.appId, appSecret: decrypt(settings.appSecret) };
+}
+/** Groups the app's bot has joined, for picking the notification target. Unsaved credentials may be tried. */
+export async function listFeishuChats(input: {
+  domain?: FeishuDomain;
+  appId?: string;
+  appSecret?: string;
+}): Promise<{ chatId: string; name: string }[]> {
+  const saved = storedNotifications();
+  const domain = input.domain ?? saved.domain;
+  const appId = input.appId || saved.appId;
+  // A secret saved for another app or domain must never be sent along with a different App ID.
+  const sameApp = appId === saved.appId && domain === saved.domain;
+  const appSecret = input.appSecret || (sameApp && saved.appSecret ? decrypt(saved.appSecret) : '');
+  if (!appId || !appSecret) throw new AppError(400, '请填写 App ID 和 App Secret');
+  validateAppId(appId);
+  return feishuChats({ domain, appId, appSecret });
+}
+/** Groups the app's bot has joined. Feishu errors become AppError(502) with a readable reason. */
+export async function feishuChats(creds: FeishuCredentials): Promise<{ chatId: string; name: string }[]> {
+  try {
+    const chats: { chatId: string; name: string }[] = [];
+    let pageToken = '';
+    for (let page = 0; page < 10; page++) {
+      const query = new URLSearchParams({
+        page_size: '100',
+        ...(pageToken ? { page_token: pageToken } : {}),
+      });
+      const data = await withToken(creds, (token) =>
+        feishu<{
+          data?: { items?: { chat_id: string; name?: string }[]; has_more?: boolean; page_token?: string };
+        }>(creds, `/open-apis/im/v1/chats?${query}`, { token }),
+      );
+      for (const item of data.data?.items ?? [])
+        if (typeof item.chat_id === 'string')
+          chats.push({ chatId: item.chat_id, name: item.name || '未命名群' });
+      if (!data.data?.has_more || !data.data.page_token) break;
+      pageToken = data.data.page_token;
+    }
+    return chats;
+  } catch (error) {
+    if (error instanceof FeishuError) throw new AppError(502, error.message);
+    throw error;
+  }
+}
+export function updateNotifications(input: {
+  enabled: boolean;
+  domain?: FeishuDomain;
+  appId?: string;
+  appSecret?: string;
+  chatId?: string;
+  chatName?: string;
+  dailyEnabled: boolean;
+  dailyTime: string;
+  timezone: string;
+}): NotificationSettings {
+  const previous = storedNotifications();
+  const domain = input.domain ?? previous.domain;
+  const appId = input.appId === undefined ? previous.appId : input.appId.trim();
+  if (appId) validateAppId(appId);
+  const chatId = input.chatId === undefined ? previous.chatId : input.chatId.trim();
+  if (chatId) validateChatId(chatId);
+  // Changing the app or domain without a new secret would pair the old secret with another app.
+  const appChanged = appId !== previous.appId || domain !== previous.domain;
+  const appSecret = input.appSecret ? encrypt(input.appSecret.trim()) : appChanged ? '' : previous.appSecret;
+  if ((input.enabled || input.dailyEnabled) && (!appId || !appSecret || !chatId))
+    throw new AppError(400, '启用通知前请填写 App ID、App Secret 并选择接收群');
+  try {
+    new Intl.DateTimeFormat('en', { timeZone: input.timezone }).format();
+  } catch {
+    throw new AppError(400, '无效的 IANA 时区');
+  }
+  const next: StoredNotifications = {
+    ...previous,
+    enabled: input.enabled,
+    domain,
+    appId,
+    appSecret,
+    chatId,
+    chatName:
+      chatId === previous.chatId && input.chatName === undefined
+        ? previous.chatName
+        : (input.chatName ?? '').slice(0, 120),
+    dailyEnabled: input.dailyEnabled,
+    dailyTime: input.dailyTime,
+    timezone: input.timezone,
+  };
+  setSetting('notifications', next);
+  return publicNotifications();
+}
+function record(kind: string, status: string, message: string): void {
+  db.prepare('INSERT INTO notification_logs VALUES (?,?,?,?,?)').run(
+    randomUUID(),
+    kind,
+    status,
+    message,
+    new Date().toISOString(),
+  );
+  const current = storedNotifications();
+  setSetting('notifications', {
+    ...current,
+    lastNotificationAt: status === 'sent' ? new Date().toISOString() : current.lastNotificationAt,
+    lastError: status === 'failed' ? message : null,
+  });
+}
+/** Sends a card message as the app's bot to a group. Feishu errors become AppError(502). */
+export async function feishuSendCard(
+  creds: FeishuCredentials,
+  chatId: string,
+  card: FeishuCard,
+): Promise<void> {
+  try {
+    await withToken(creds, (token) =>
+      feishu(creds, '/open-apis/im/v1/messages?receive_id_type=chat_id', {
+        method: 'POST',
+        token,
+        body: { receive_id: chatId, msg_type: 'interactive', content: JSON.stringify(card) },
+      }),
+    );
+  } catch (error) {
+    throw new AppError(
+      502,
+      error instanceof FeishuError ? error.message : '飞书通知发送失败，请检查服务端网络及应用配置',
+    );
+  }
+}
+export async function sendNotification(kind: string, spec: CardSpec): Promise<void> {
+  const settings = storedNotifications();
+  const creds = savedCredentials();
+  if (!settings.chatId) throw new AppError(400, '尚未选择接收通知的飞书群');
+  try {
+    await feishuSendCard(creds, settings.chatId, buildCard(spec));
+    record(kind, 'sent', cardSummary(spec));
+  } catch (error) {
+    const message = error instanceof AppError ? error.message : '飞书通知发送失败';
+    record(kind, 'failed', message);
+    throw error;
+  }
+}
+export function sendTestNotification(): Promise<void> {
+  const link = pageUrl('admin');
+  return sendNotification('test', {
+    title: '✅ 飞书通知已连接',
+    template: 'green',
+    intro: '机器人连接成功。低余额告警和每日消费报告将发送到本群。',
+    notes: ['DeepSeek Balance · 管理端通知'],
+    ...(link ? { link: { text: '打开管理端', url: link } } : {}),
+  });
+}
+let checkingAlerts = false;
+export async function checkBalanceAlerts(): Promise<void> {
+  if (checkingAlerts || !storedNotifications().enabled) return;
+  checkingAlerts = true;
+  try {
+    const candidates = keyRows().filter(
+      (k) =>
+        k.enabled &&
+        k.last_sync_at &&
+        k.budget - k.used <= k.alert_threshold &&
+        (!k.last_alert_at || Date.now() - Date.parse(k.last_alert_at) > 24 * 3600000),
+    );
+    const link = pageUrl('admin');
+    for (let start = 0; start < candidates.length; start += 20) {
+      const batch = candidates.slice(start, start + 20);
+      await sendNotification('balance', {
+        title: `⚠️ 余额预警 · ${batch.length} 个 Key 低于预警线`,
+        template: 'red',
+        intro: '以下 Key 的剩余预算已低于预警线，请及时调整预算或提醒使用人。',
+        items: batch.map((k) => ({
+          title: k.name,
+          subtitle: `${k.owner_name || '未分配'} · ${k.masked_key}`,
+          fields: [
+            {
+              label: '剩余额度',
+              value: remainingText(
+                amount(k.budget - k.used),
+                amount(k.budget),
+                k.currency,
+                amount(k.alert_threshold),
+              ),
+            },
+            { label: '预警线', value: cardMoney(amount(k.alert_threshold), k.currency) },
+            {
+              label: '已用 / 预算',
+              value: `${cardMoney(amount(k.used), k.currency)} / ${cardMoney(amount(k.budget), k.currency)}`,
+            },
+            { label: '预算使用', value: usageBar(k.used, k.budget) },
+          ],
+        })),
+        notes: ['同一 Key 24 小时内最多提醒一次；调整预算或预警线后会重新计算。'],
+        ...(link ? { link: { text: '查看 Key 与预算', url: link } } : {}),
+      });
+      for (const key of batch)
+        db.prepare('UPDATE api_keys SET last_alert_at=?,last_alert_remaining=? WHERE id=?').run(
+          new Date().toISOString(),
+          key.budget - key.used,
+          key.id,
+        );
+    }
+  } finally {
+    checkingAlerts = false;
+  }
+}
+const REPORT_ITEMS = 30;
+export async function sendDailyReport(): Promise<void> {
+  const date = addDays(dateInZone(), -1);
+  const rows = db
+    .prepare(
+      `SELECT k.name,k.masked_key,k.budget,a.currency,a.tracking_from,a.sync_status,k.last_sync_at,u.display_name owner,
+        COALESCE(d.cost,0) cost,COALESCE(d.requests,0) requests,
+        COALESCE((SELECT SUM(cost) FROM usage_daily x WHERE x.key_id=k.id),0) used
+      FROM api_keys k JOIN accounts a ON a.id=k.account_id LEFT JOIN users u ON u.id=k.owner_id
+      LEFT JOIN usage_daily d ON d.key_id=k.id AND d.date=? ORDER BY a.currency,d.cost DESC`,
+    )
+    .all(date) as {
+    name: string;
+    masked_key: string;
+    budget: number;
+    used: number;
+    owner: string | null;
+    currency: string;
+    cost: number;
+    requests: number;
+    tracking_from: string;
+    sync_status: string;
+    last_sync_at: string | null;
+  }[];
+  const dayEnd = Date.parse(`${addDays(date, 1)}T00:00:00+08:00`);
+  const isPending = (row: (typeof rows)[number]) =>
+    row.tracking_from <= date &&
+    (!row.last_sync_at || Date.parse(row.last_sync_at) < dayEnd || row.sync_status !== 'ok');
+  const pending = rows.filter(isPending);
+  const totals = new Map<string, number>();
+  rows.forEach((row) => totals.set(row.currency, (totals.get(row.currency) || 0) + row.cost));
+  const accounts = db.prepare("SELECT COUNT(*) as count FROM accounts WHERE sync_status='error'").get() as {
+    count: number;
+  };
+  // Keys with activity first; idle keys are only counted to keep the card short.
+  const active = rows.filter((row) => row.cost > 0 || row.requests > 0);
+  const idle = rows.length - active.length;
+  const link = pageUrl('admin');
+  await sendNotification('daily', {
+    title: `📊 DeepSeek 消耗日报 · ${date}`,
+    template: 'blue',
+    stats: [
+      ...(totals.size
+        ? [...totals].map(([currency, cost]) => ({
+            label: `昨日消费（${currency}）`,
+            value: `**${cardMoney(amount(cost), currency)}**`,
+          }))
+        : [{ label: '昨日消费', value: '**¥0.00**' }]),
+      { label: '请求次数', value: `**${count(rows.reduce((n, r) => n + r.requests, 0))}**` },
+      { label: '活跃 Key', value: `**${active.length}** / ${rows.length}` },
+    ],
+    items: active.slice(0, REPORT_ITEMS).map((row) => ({
+      title: row.name,
+      subtitle: `${row.owner || '未分配'} · ${row.masked_key}`,
+      fields: [
+        {
+          label: '昨日消费',
+          value: `**${cardMoney(amount(row.cost), row.currency)}**${isPending(row) ? ` ${color('待更新', 'grey')}` : ''}`,
+        },
+        { label: '请求次数', value: count(row.requests) },
+        {
+          label: '剩余额度',
+          value: remainingText(amount(row.budget - row.used), amount(row.budget), row.currency),
+        },
+        { label: '预算使用', value: usageBar(row.used, row.budget) },
+      ],
+    })),
+    notes: [
+      '统计口径：北京时间昨日，按官方同步数据。',
+      ...(active.length > REPORT_ITEMS
+        ? [`另有 ${active.length - REPORT_ITEMS} 个有消费的 Key 未展开，请在管理端查看。`]
+        : []),
+      ...(idle ? [`${idle} 个 Key 昨日无调用。`] : []),
+      ...(!rows.length ? ['尚无已登记的 API Key。'] : []),
+      ...(pending.length ? [`⚠️ ${pending.length} 个 Key 尚未完成该日同步，金额为当前已记录值。`] : []),
+      ...(accounts.count ? [`⚠️ ${accounts.count} 个官方账号同步异常，数据可能不完整。`] : []),
+    ],
+    ...(link ? { link: { text: '查看用量详情', url: link } } : {}),
+  });
+}

@@ -1,0 +1,302 @@
+export type Role = 'admin' | 'user';
+export interface User {
+  id: string;
+  username: string;
+  displayName: string;
+  role: Role;
+  createdAt: string;
+}
+export interface Account {
+  id: string;
+  name: string;
+  email: string;
+  trackingFrom: string;
+  currency: string;
+  balance: number | null;
+  grantedBalance: number | null;
+  toppedUpBalance: number | null;
+  hasUserToken: boolean;
+  maskedApiKey: string;
+  lastSyncAt: string | null;
+  syncStatus: 'never' | 'ok' | 'error';
+  syncError: string | null;
+  createdAt: string;
+}
+export interface ApiKey {
+  id: string;
+  accountId: string;
+  accountName: string;
+  name: string;
+  officialKeyName: string;
+  maskedKey: string;
+  ownerId: string | null;
+  ownerName: string | null;
+  budget: number;
+  used: number;
+  remaining: number;
+  currency: string;
+  enabled: boolean;
+  alertThreshold: number;
+  lastSyncAt: string | null;
+  createdAt: string;
+}
+export interface UsagePoint {
+  date: string;
+  cost: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheHitTokens: number;
+  requests: number;
+  /** Per-key breakdown for this day, only keys with activity, sorted by cost desc. */
+  byKey?: { keyId: string; name: string; cost: number; requests: number; tokens: number }[];
+  /** Per-model (官方「调用类型」) breakdown for this day, same shape as byKey with keyId = model name. */
+  byModel?: { keyId: string; name: string; cost: number; requests: number; tokens: number }[];
+}
+/** One official model over the selected window, with its daily request / token split. */
+export interface ModelUsageSummary {
+  model: string;
+  cost: number;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheHitTokens: number;
+  series: {
+    date: string;
+    cost: number;
+    requests: number;
+    cacheHitTokens: number;
+    cacheMissTokens: number;
+    outputTokens: number;
+  }[];
+}
+export interface KeyUsageSummary {
+  keyId: string;
+  name: string;
+  cost: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheHitTokens: number;
+  requests: number;
+  currency: string;
+}
+export interface UsageResponse {
+  from: string;
+  to: string;
+  currency: string;
+  totals: Omit<UsagePoint, 'date'>;
+  series: UsagePoint[];
+  byKey: KeyUsageSummary[];
+  byCurrency: { currency: string; cost: number }[];
+  /** Sorted by cost desc; empty until a sync has stored per-model detail. */
+  models?: ModelUsageSummary[];
+}
+export interface Dashboard {
+  accounts: Account[];
+  keys: ApiKey[];
+  usage: UsageResponse;
+  usersCount: number;
+  lastSyncAt: string | null;
+  /** Earliest synced usage day visible to this user (YYYY-MM-DD), null when nothing is synced yet. */
+  firstUsageDate: string | null;
+}
+/** User portal (no login): a key the visitor proved they hold by sending its full value. */
+export interface PortalKey {
+  id: string;
+  name: string;
+  maskedKey: string;
+  budget: number;
+  used: number;
+  remaining: number;
+  currency: string;
+  trackingFrom: string;
+  lastSyncAt: string | null;
+}
+/** unverified: matched an imported key but DeepSeek could not be reached (or rate limited); retry later. */
+export type PortalKeyStatus = 'ok' | 'unknown' | 'unverified';
+export interface PortalLookupRequest {
+  apiKeys: string[];
+  from?: string;
+  to?: string;
+  keyId?: string;
+  currency?: 'CNY' | 'USD';
+}
+export interface PortalLookupResponse {
+  /** Same order as the request's apiKeys; keyId is set when status is ok. */
+  results: { status: PortalKeyStatus; keyId: string | null }[];
+  keys: PortalKey[];
+  usage: UsageResponse | null;
+  firstUsageDate: string | null;
+  /** Set when the on-demand refresh from DeepSeek failed; figures are from the previous sync. */
+  syncWarning?: string;
+}
+/** Feishu notifications a portal user configures for their own keys (own Feishu app). */
+export interface PortalNotifier {
+  domain: 'feishu' | 'lark';
+  appId: string;
+  hasAppSecret: boolean;
+  chatId: string;
+  chatName: string;
+  alertEnabled: boolean;
+  /** Alert when a key's remaining budget is at or below this, in the key's currency. */
+  alertThreshold: number;
+  dailyEnabled: boolean;
+  /** HH:mm, Beijing time. */
+  dailyTime: string;
+  lastSentAt: string | null;
+  lastError: string | null;
+}
+export interface PortalNotifierInput {
+  domain: 'feishu' | 'lark';
+  appId: string;
+  /** Blank keeps the secret already saved for the same app on these keys. */
+  appSecret?: string;
+  chatId: string;
+  chatName?: string;
+  alertEnabled: boolean;
+  alertThreshold: number;
+  dailyEnabled: boolean;
+  dailyTime: string;
+}
+export interface PortalNotifierState {
+  keys: { keyId: string; configured: boolean }[];
+  /** Most recently saved config among the keys, or null. */
+  config: PortalNotifier | null;
+  /** True when some keys have no config or differing configs. */
+  mixed: boolean;
+}
+export interface NotificationSettings {
+  enabled: boolean;
+  /** feishu: open.feishu.cn; lark: open.larksuite.com */
+  domain: 'feishu' | 'lark';
+  /** Feishu custom app ID (cli_…). */
+  appId: string;
+  hasAppSecret: boolean;
+  /** Target group chat_id (oc_…) that the app's bot has joined. */
+  chatId: string;
+  chatName: string;
+  dailyEnabled: boolean;
+  dailyTime: string;
+  timezone: string;
+  lastDailyDate: string | null;
+  lastNotificationAt: string | null;
+  lastError: string | null;
+}
+export interface FeishuChat {
+  chatId: string;
+  name: string;
+}
+export interface NotificationLog {
+  id: string;
+  kind: string;
+  status: string;
+  message: string;
+  createdAt: string;
+}
+export interface AuditEntry {
+  id: string;
+  actor: string;
+  action: string;
+  detail: string;
+  createdAt: string;
+}
+export interface AppSettings {
+  syncIntervalMinutes: number;
+  retentionDays: number;
+}
+export interface SessionResponse {
+  user: User;
+  csrfToken: string;
+}
+export interface SetupStatus {
+  needsSetup: boolean;
+  demo: boolean;
+}
+export interface AccountInput {
+  name: string;
+  email?: string;
+  apiKey?: string;
+  userToken?: string;
+  currency?: string;
+  trackingFrom?: string;
+}
+export interface OfficialLoginInput {
+  email: string;
+  password: string;
+  areaCode?: string;
+}
+export interface KeyInput {
+  accountId: string;
+  name: string;
+  officialKeyName: string;
+  apiKey?: string;
+  ownerId?: string | null;
+  budget: number;
+  alertThreshold?: number;
+  enabled?: boolean;
+}
+export interface OfficialKey {
+  name: string;
+  maskedKey: string;
+  id: string;
+  createdAt?: string | null;
+  lastUsedAt?: string | null;
+}
+/** Live per-key usage read from the official usage page; independent of registered budgets. */
+export interface OfficialKeyUsage extends OfficialKey {
+  cost: number;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheHitTokens: number;
+  activeDays: number;
+  /** false for usage reported under a key that no longer exists */
+  exists: boolean;
+  registered: boolean;
+}
+export interface OfficialUsageResponse {
+  accountId: string;
+  currency: string;
+  from: string;
+  to: string;
+  totalCost: number;
+  keys: OfficialKeyUsage[];
+}
+export interface SyncResult {
+  accountId: string;
+  ok: boolean;
+  message: string;
+  records: number;
+}
+
+/** All routes are prefixed /api. Mutations require X-CSRF-Token from session response; auth uses HttpOnly cookie.
+ GET /setup -> SetupStatus; POST /setup {username,password,displayName} -> SessionResponse (first admin only)
+ POST /auth/login {username,password} -> SessionResponse; POST /auth/logout -> {ok:true}; GET /auth/me -> SessionResponse
+ GET /dashboard?days=7&keyId=... -> Dashboard (scoped to current user; admin sees all)
+ GET /usage?from=YYYY-MM-DD&to=YYYY-MM-DD&keyId=...&currency=CNY -> UsageResponse
+ GET /keys -> ApiKey[] (scoped); POST /keys/claim {apiKey:string} -> ApiKey (claim admin-registered unassigned key only)
+ Admin only:
+ GET /admin/accounts -> Account[]; POST /admin/accounts AccountInput -> Account;
+ PATCH /admin/accounts/:id Partial<AccountInput> -> Account; DELETE /admin/accounts/:id -> {ok:true} (409 if attached keys)
+ POST /admin/accounts/login OfficialLoginInput -> {userToken:string} (private official login, may require manual token)
+ GET /admin/accounts/:id/official-keys -> OfficialKey[]
+ GET /admin/accounts/:id/official-usage?days=30 -> OfficialUsageResponse (live from official, no registration needed)
+ GET|POST /admin/accounts/browser-login, GET|DELETE /admin/accounts/browser-login/:id (visible Chrome on the server machine)
+ POST /admin/accounts/:id/sync -> SyncResult; POST /admin/sync -> SyncResult[]
+ GET /admin/keys -> ApiKey[]; POST /admin/keys KeyInput -> ApiKey; PATCH /admin/keys/:id Partial<KeyInput> -> ApiKey; DELETE /admin/keys/:id -> {ok:true}
+ GET /admin/users -> User[]; POST /admin/users {username,password,displayName} -> User; PATCH /admin/users/:id {displayName?,password?} -> User
+ GET /admin/notifications -> NotificationSettings; PUT /admin/notifications {enabled,domain?,appId?,appSecret?,chatId?,chatName?,dailyEnabled,dailyTime,timezone} -> NotificationSettings
+   (blank appSecret keeps current unless appId/domain changed; sends as the Feishu custom app's bot via tenant_access_token)
+ POST /admin/notifications/chats {domain?,appId?,appSecret?} -> FeishuChat[] (groups the bot joined; blank fields use saved values)
+ POST /admin/notifications/test -> {ok:true}; POST /admin/notifications/daily -> {ok:true}; GET /admin/notifications/logs -> NotificationLog[]
+ GET /admin/settings -> AppSettings; PUT /admin/settings AppSettings -> AppSettings; GET /admin/audit -> AuditEntry[]
+ User portal (no login, sessions and CSRF are not used):
+ GET /portal/meta -> {demo:boolean}
+ POST /portal/lookup PortalLookupRequest -> PortalLookupResponse (keys matched by SHA-256 fingerprint of the full API key;
+   a key imported by sync without a fingerprint is bound on first lookup after DeepSeek accepts it;
+   accounts not synced in the last 5 minutes are synced from DeepSeek before answering, waiting up to 20 s)
+ Portal Feishu notifications (apply to every key in apiKeys that resolves; only holders of a key can see/change its config):
+ POST /portal/notifier {apiKeys} -> PortalNotifierState; PUT /portal/notifier {apiKeys,config:PortalNotifierInput} -> PortalNotifierState
+ DELETE /portal/notifier {apiKeys} -> PortalNotifierState; POST /portal/notifier/chats {apiKeys,domain,appId,appSecret?} -> FeishuChat[]
+ POST /portal/notifier/test {apiKeys} -> {ok:true}
+ Errors: {error:string,code?:string}. No demo fallback on upstream errors. Date window is inclusive, timezone Asia/Shanghai by default.
+ */
