@@ -514,6 +514,7 @@ b {
   gap: 2px;
 }
 .segmented button {
+  white-space: nowrap;
   min-height: 30px;
   font-size: 11px;
   padding: 7px 15px;
@@ -2599,6 +2600,8 @@ label.portal-remember {
   display: inline-flex;
   align-items: center;
   gap: 8px;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 .portal-key-list {
   list-style: none;
