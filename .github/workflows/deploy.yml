@@ -1,0 +1,54 @@
+name: Deploy
+# Runs after CI passes on main (or by hand). Builds here, ships a bundle over SSH; the server never pulls from GitHub.
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+jobs:
+  deploy:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment:
+      name: production
+      url: ${{ vars.PUBLIC_URL }}
+    env:
+      SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ env.SHA }}
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm run build
+      - run: npm prune --omit=dev
+      - name: Bundle
+        run: |
+          tar -czf bundle.tgz \
+            package.json package-lock.json node_modules packages/shared \
+            apps/server/package.json apps/server/dist \
+            apps/web/package.json apps/web/dist apps/web/dist-portal
+          ls -lh bundle.tgz
+      - name: Ship to server
+        env:
+          SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          HOST: ${{ secrets.DEPLOY_HOST }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$SSH_KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
+          printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          # The key is bound to the deploy command on the server; the argument is the commit.
+          ssh -i ~/.ssh/deploy_key -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=20 \
+            "root@$HOST" "$SHA" < bundle.tgz
+      - name: Public health check
+        if: vars.PUBLIC_URL != ''
+        run: curl -fsS --retry 5 --retry-delay 3 --retry-all-errors -m 10 "${{ vars.PUBLIC_URL }}/health"

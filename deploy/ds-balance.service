@@ -1,0 +1,25 @@
+[Unit]
+Description=DeepSeek Balance
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ds-balance
+Group=ds-balance
+WorkingDirectory=/opt/ds-balance/current
+ExecStart=/opt/ds-balance/node/bin/node /opt/ds-balance/current/apps/server/dist/index.js
+EnvironmentFile=/etc/ds-balance/server.env
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/ds-balance
+SyslogIdentifier=ds-balance
+
+[Install]
+WantedBy=multi-user.target

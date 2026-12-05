@@ -156,6 +156,16 @@ NODE_ENV=production npm start
 
 建议用 systemd、pm2 等工具守护进程。定时同步、告警和日报都由这个进程内置的调度器执行，**服务需要常驻运行**，不依赖 crontab。
 
+### 方式三：GitHub Actions 自动部署到自己的服务器
+
+`deploy/` 目录是一套不依赖 Docker 的部署方案（systemd + nginx），CI 通过后自动发布新版本：
+
+- `server-setup.sh`：在服务器上以 root 运行一次，创建 `ds-balance` 用户、目录（程序 `/opt/ds-balance`，数据 `/var/lib/ds-balance`，配置 `/etc/ds-balance/server.env`），安装独立的 Node 22、systemd 服务和 nginx 入口，并把 CI 部署公钥绑定到部署命令上（这把密钥不能开终端、不能转发端口）。
+- `remote-deploy.sh`：每次部署时在服务器上执行。解压新版本、备份数据库、切换版本、健康检查，失败自动回滚；版本和备份各保留 5 份。
+- `.github/workflows/deploy.yml`：在 GitHub 上构建打包，通过 SSH 传给服务器。需要在仓库的 `production` 环境里配置 Secrets：`DEPLOY_HOST`、`DEPLOY_SSH_KEY`（部署私钥）、`DEPLOY_KNOWN_HOSTS`（`ssh-keyscan` 得到的服务器指纹），以及变量 `PUBLIC_URL`（部署后从外网检查一次）。
+
+脚本里的端口（nginx 对外 8080，应用 127.0.0.1:3110）和宝塔 nginx 路径按自己的服务器调整。
+
 ### 反向代理（nginx 示例）
 
 ```nginx
