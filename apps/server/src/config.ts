@@ -20,6 +20,19 @@ function loadMasterKey(): Buffer {
   if (key.length !== 32) throw new Error('master.key 格式错误');
   return key;
 }
+/**
+ * Which proxies may set X-Forwarded-For, so rate limits see the real client IP.
+ * Default 'loopback' fits a reverse proxy on the same host; a number trusts that many hops (e.g. Docker
+ * behind one proxy: 1); 'false' trusts none. Never trust everything: clients could then fake their IP.
+ */
+function parseTrustProxy(value: string | undefined): boolean | number | string {
+  if (!value?.trim()) return 'loopback';
+  const v = value.trim();
+  if (v === 'false') return false;
+  if (v === 'true')
+    throw new Error('TRUST_PROXY=true 会信任任意客户端伪造的 IP，请改用代理层数（如 1）或地址');
+  return /^\d+$/.test(v) ? Number(v) : v;
+}
 export const config = {
   port: Number(process.env.PORT || 3001),
   host: process.env.HOST || '127.0.0.1',
@@ -27,6 +40,7 @@ export const config = {
   masterKey: loadMasterKey(),
   secureCookie: process.env.COOKIE_SECURE === 'true',
   publicOrigin: process.env.PUBLIC_ORIGIN || '',
+  trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
   demo: process.env.DEMO_MODE === 'true',
   webDist: path.join(rootDir, 'apps/web/dist'),
   portalDist: path.join(rootDir, 'apps/web/dist-portal'),

@@ -853,3 +853,32 @@ test('Feishu cards escape user text and render budget figures', async () => {
   );
   assert.equal(card.elements[1]!.text!.content, "**a&#42;b**  <font color='grey'>sk-&#42;&#42;&#42;</font>");
 });
+
+test('rate limits see the client IP forwarded by a local reverse proxy', async () => {
+  const { config } = await import('./config.js');
+  assert.equal(config.trustProxy, 'loopback');
+  // supertest connects over loopback, like nginx on the same host: X-Forwarded-For is honoured.
+  const seen = await import('express').then(({ default: express }) => {
+    const probe = express();
+    probe.set('trust proxy', config.trustProxy);
+    probe.get('/', (req, res) => res.json({ ip: req.ip }));
+    return supertest(probe).get('/').set('X-Forwarded-For', '203.0.113.7');
+  });
+  assert.equal(seen.body.ip, '203.0.113.7');
+  // Login failures from one client do not lock out another one behind the same proxy.
+  for (let i = 0; i < 21; i++)
+    await supertest(app)
+      .post('/api/auth/login')
+      .set('X-Forwarded-For', '203.0.113.50')
+      .send({ username: 'nobody', password: 'wrong' });
+  const locked = await supertest(app)
+    .post('/api/auth/login')
+    .set('X-Forwarded-For', '203.0.113.50')
+    .send({ username: 'nobody', password: 'wrong' });
+  assert.equal(locked.status, 429);
+  const other = await supertest(app)
+    .post('/api/auth/login')
+    .set('X-Forwarded-For', '203.0.113.51')
+    .send({ username: 'nobody', password: 'wrong' });
+  assert.equal(other.status, 401);
+});

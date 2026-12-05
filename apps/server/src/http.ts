@@ -3,8 +3,11 @@ import path from 'node:path';
 import { existsSync } from 'node:fs';
 import { ZodError } from 'zod';
 import { AppError } from './security.js';
+import { config } from './config.js';
 export function useSecurityHeaders(app: express.Express): void {
   app.disable('x-powered-by');
+  // Rate limits key on req.ip; behind a reverse proxy it must come from X-Forwarded-For.
+  app.set('trust proxy', config.trustProxy);
   app.use((_req, res, next) => {
     res.set({
       'X-Content-Type-Options': 'nosniff',

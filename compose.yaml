@@ -10,6 +10,8 @@ services:
       PORT: 3001
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-http://localhost:3001}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      # Requests reach the container through Docker's network, not loopback: trust one proxy hop.
+      TRUST_PROXY: ${TRUST_PROXY:-1}
     volumes:
       - balance-data:/app/.data
 volumes:
