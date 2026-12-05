@@ -1,6 +1,7 @@
 node_modules
 **/dist
 **/dist-portal
+**/dist-demo
 .data
 package-lock.json
 test-results

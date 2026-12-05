@@ -8,7 +8,9 @@
     "dev:portal": "vite --config vite.portal.config.ts --host 0.0.0.0",
     "build": "tsc --noEmit && vite build && vite build --config vite.portal.config.ts",
     "typecheck": "tsc --noEmit",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "dev:demo": "vite --config vite.demo.config.ts",
+    "build:demo": "tsc --noEmit && vite build --config vite.demo.config.ts"
   },
   "dependencies": {
     "@ds-balance/shared": "0.1.0",

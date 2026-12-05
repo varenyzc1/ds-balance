@@ -6,6 +6,8 @@
 
 ![用户端：粘贴 Key 查看用量与剩余额度](docs/screenshots/portal-report.png)
 
+**[在线演示 →](https://varenyzc1.github.io/ds-balance/)** 直接在浏览器里体验用户端和管理端（示例数据，不连接任何服务，底部可切换两端）。
+
 > 本项目与 DeepSeek 官方无关，是社区开发的自托管工具。部分数据通过 DeepSeek 平台网页使用的接口读取，官方可能随时调整，详见[已知限制](#已知限制)。
 
 ## 目录
@@ -114,6 +116,8 @@ DeepSeek 官方的计费单位是**账号**：一个账号下的所有 API Key �
 ![告警与日报](docs/screenshots/admin-notifications.png)
 
 ## 五分钟体验
+
+想先看看界面，可以打开[在线演示](https://varenyzc1.github.io/ds-balance/)：它是用真实前端加浏览器内的模拟接口构建的静态站点（`npm run build:demo -w @ds-balance/web`，由 `.github/workflows/pages.yml` 发布到 GitHub Pages），修改只保存在你的浏览器里。想在本机跑完整服务：
 
 不需要真实账号。演示模式会自动生成两个官方账号、四个 Key 和 60 天用量，并且不会连接 DeepSeek 或飞书。
 

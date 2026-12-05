@@ -349,9 +349,11 @@ function App() {
     <Auth setup={setup} demo={demo} onSession={accept} />
   );
 }
+// Routes are written as /admin/...; a build served below a sub-path (the GitHub Pages demo) adds it here.
+const basename = import.meta.env.BASE_URL.replace(/\/$/, '').replace(/\/admin$/, '');
 createRoot(document.getElementById('root')!).render(
   <React.StrictMode>
-    <BrowserRouter>
+    <BrowserRouter basename={basename || undefined}>
       <App />
     </BrowserRouter>
   </React.StrictMode>,
