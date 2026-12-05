@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>DS Balance 助手设置</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <main>
+      <h1>DS Balance 助手</h1>
+      <p class="lead">
+        连接你的 DS Balance 服务后，打开 DeepSeek 开放平台（platform.deepseek.com）时，API Key
+        旁会显示归属人、预算和余量，可直接修改；页面右下角的面板可以一键把官网当前登录的 Token 更新到 DS
+        Balance。
+      </p>
+      <form id="form">
+        <label>
+          DS Balance 服务地址
+          <input
+            id="serverUrl"
+            type="url"
+            required
+            placeholder="例如 https://balance.example.com"
+            autocomplete="off"
+          />
+          <small>管理端地址去掉末尾的 /admin。</small>
+        </label>
+        <label>
+          插件访问令牌
+          <input
+            id="token"
+            type="password"
+            required
+            placeholder="dsb_…"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <small
+            >在管理端「系统设置 → 浏览器插件」生成；令牌只能操作 Key、预算和官方登录
+            Token，可随时撤销。</small
+          >
+        </label>
+        <label class="check">
+          <input id="inline" type="checkbox" checked />
+          在官网的 API Key 名称旁显示预算标注
+        </label>
+        <div class="actions">
+          <button type="submit">保存并测试连接</button>
+          <button type="button" id="clear" class="secondary">断开连接</button>
+        </div>
+        <p id="status" role="status"></p>
+      </form>
+    </main>
+    <script src="options.js"></script>
+  </body>
+</html>

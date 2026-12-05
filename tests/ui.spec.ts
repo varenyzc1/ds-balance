@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { test, expect, type Download, type Page } from '@playwright/test';
 const downloaded = async (file: Download) => readFile((await file.path())!, 'utf8');
@@ -131,6 +132,7 @@ test('hiding a portal key excludes it from usage and notifier requests and survi
   page,
 }) => {
   const keys = ['sk-demo-key-0-for-preview-only', 'sk-demo-key-1-for-preview-only'];
+  const hashes = keys.map((key) => createHash('sha256').update(key).digest('hex'));
   await page.setViewportSize({ width: 320, height: 760 });
   await page.goto('/');
   await page.evaluate((legacyKeys) => {
@@ -141,7 +143,9 @@ test('hiding a portal key excludes it from usage and notifier requests and survi
   page.on('request', (request) => {
     const path = new URL(request.url()).pathname;
     if (request.method() === 'POST' && (path.endsWith('/lookup') || path.endsWith('/notifier'))) {
-      submitted.push({ path, keys: request.postDataJSON().apiKeys });
+      const body = request.postDataJSON();
+      expect(body.apiKeys, 'full keys stay in the browser').toBeUndefined();
+      submitted.push({ path, keys: body.keyHashes.map((h: string) => hashes.indexOf(h)) });
     }
   });
   const rows = page.locator('.portal-key-list li');
@@ -155,6 +159,10 @@ test('hiding a portal key excludes it from usage and notifier requests and survi
   await expect(first.getByText('日常编程', { exact: true })).toBeVisible();
   await expect(second.getByText('产品实验', { exact: true })).toBeVisible();
   await expect(notifier).toBeEnabled();
+  // Full keys saved by an older version are replaced by fingerprints as soon as the page loads.
+  const stored = await page.evaluate(() => localStorage.getItem('ds-balance.portal.keys') ?? '');
+  expect(stored).not.toContain('sk-demo');
+  expect(stored).toContain(hashes[0]);
 
   await page.getByRole('button', { name: '筛选 Key' }).click();
   const filtered = page.waitForResponse(
@@ -173,8 +181,8 @@ test('hiding a portal key excludes it from usage and notifier requests and survi
   await expect(budgets.getByText('日常编程')).toHaveCount(0);
   await expect(notifier).toBeEnabled();
   expect(submitted.slice(beforeHide)).toEqual([
-    { path: '/api/portal/lookup', keys: [keys[1]] },
-    { path: '/api/portal/notifier', keys: [keys[1]] },
+    { path: '/api/portal/lookup', keys: [1] },
+    { path: '/api/portal/notifier', keys: [1] },
   ]);
   await noOverflow(page);
 
@@ -194,8 +202,8 @@ test('hiding a portal key excludes it from usage and notifier requests and survi
   await expect(budgets.getByText('日常编程', { exact: true })).toBeVisible();
   await expect(notifier).toBeEnabled();
   expect(submitted.slice(beforeHideAll)).toEqual([
-    { path: '/api/portal/lookup', keys: [keys[0]] },
-    { path: '/api/portal/notifier', keys: [keys[0]] },
+    { path: '/api/portal/lookup', keys: [0] },
+    { path: '/api/portal/notifier', keys: [0] },
   ]);
 });
 

@@ -10,7 +10,7 @@
   ],
   "scripts": {
     "dev": "concurrently -n server,admin,user -c blue,green,magenta \"npm run dev -w @ds-balance/server\" \"npm run dev -w @ds-balance/web\" \"npm run dev:portal -w @ds-balance/web\"",
-    "build": "npm run build -w @ds-balance/shared && npm run build -w @ds-balance/server && npm run build -w @ds-balance/web",
+    "build": "npm run build -w @ds-balance/shared && npm run build -w @ds-balance/server && npm run build -w @ds-balance/web && npm run build -w @ds-balance/extension",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test -w @ds-balance/server",
     "test:e2e": "playwright test",

@@ -1,0 +1,21 @@
+{
+  "manifest_version": 3,
+  "name": "DS Balance 助手",
+  "version": "0.1.0",
+  "description": "在 DeepSeek 开放平台直接查看和管理 DS Balance 里每个 API Key 的归属、预算与余量，并一键更新官方登录 Token。",
+  "icons": { "16": "icon-16.png", "48": "icon-48.png", "128": "icon-128.png" },
+  "action": {
+    "default_title": "DS Balance 助手设置",
+    "default_icon": { "16": "icon-16.png", "48": "icon-48.png" }
+  },
+  "options_page": "options.html",
+  "background": { "service_worker": "background.js" },
+  "permissions": ["storage"],
+  "content_scripts": [
+    {
+      "matches": ["https://platform.deepseek.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

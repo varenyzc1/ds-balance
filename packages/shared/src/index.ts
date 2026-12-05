@@ -164,17 +164,28 @@ export interface PortalKey {
   lastSyncAt: string | null;
   forecast: KeyForecast | null;
 }
-/** unverified: matched an imported key but DeepSeek could not be reached (or rate limited); retry later. */
-export type PortalKeyStatus = 'ok' | 'unknown' | 'unverified';
+/**
+ * unverified: matched an imported key but DeepSeek could not be reached (or rate limited); retry later.
+ * bindable: unknown fingerprint, but exactly one sync-imported key has this official mask; send the
+ * full key once (apiKeys) so the server can verify it with DeepSeek and bind it.
+ */
+export type PortalKeyStatus = 'ok' | 'unknown' | 'unverified' | 'bindable';
+/**
+ * Keys travel as fingerprints (keyFingerprint) with their official masks; the full key is only sent
+ * in apiKeys for a one-time binding. Older clients may still send only apiKeys.
+ */
 export interface PortalLookupRequest {
-  apiKeys: string[];
+  keyHashes?: string[];
+  /** Same order as keyHashes: officialKeyMask of each key. */
+  keyMasks?: string[];
+  apiKeys?: string[];
   from?: string;
   to?: string;
   keyId?: string;
   currency?: 'CNY' | 'USD';
 }
 export interface PortalLookupResponse {
-  /** Same order as the request's apiKeys; keyId is set when status is ok. */
+  /** Same order as the request's keyHashes (or apiKeys); keyId is set when status is ok. */
   results: { status: PortalKeyStatus; keyId: string | null }[];
   keys: PortalKey[];
   usage: UsageResponse | null;
@@ -293,6 +304,9 @@ export interface KeyInput {
   enabled?: boolean;
   /** Reason recorded in the budget history when budget or threshold changes. */
   budgetNote?: string;
+  /** Bind a full key without sending it: keyFingerprint and officialKeyMask computed in the browser. */
+  apiKeyHash?: string;
+  apiKeyMask?: string;
 }
 export interface OfficialKey {
   name: string;
@@ -321,6 +335,38 @@ export interface OfficialUsageResponse {
   totalCost: number;
   keys: OfficialKeyUsage[];
 }
+/** Browser-extension access token; the secret is only returned once, at creation. */
+export interface AccessToken {
+  id: string;
+  name: string;
+  createdAt: string;
+  lastUsedAt: string | null;
+}
+export interface AccessTokenCreated extends AccessToken {
+  token: string;
+}
+/**
+ * What the extension needs on platform.deepseek.com: which DS Balance account the signed-in official
+ * account is (by the SHA-256 of its login token, else by its API key names) and that account's keys.
+ */
+export interface ExtensionContextInput {
+  /** SHA-256 hex of the page's userToken; the token itself is only sent when saving it. */
+  tokenHash?: string;
+  officialKeyNames?: string[];
+}
+export interface ExtensionContext {
+  user: { displayName: string };
+  accounts: Account[];
+  matchedAccountId: string | null;
+  /** token: the page's login is the one DS Balance has; keys: matched by key names, token differs. */
+  matchedBy: 'token' | 'keys' | null;
+  keys: ApiKey[];
+  owners: { id: string; displayName: string }[];
+}
+export interface ExtensionTokenResult {
+  account: Account;
+  sync: SyncResult;
+}
 export interface SyncResult {
   accountId: string;
   ok: boolean;
@@ -345,6 +391,11 @@ export interface SyncResult {
  POST /admin/accounts/:id/sync -> SyncResult; POST /admin/sync -> SyncResult[]
  GET /admin/keys -> ApiKey[]; POST /admin/keys KeyInput -> ApiKey; PATCH /admin/keys/:id Partial<KeyInput> -> ApiKey; DELETE /admin/keys/:id -> {ok:true}
  GET /admin/keys/:id/budget-history -> BudgetChange[] (newest first)
+ GET /admin/access-tokens -> AccessToken[]; POST /admin/access-tokens {name} -> AccessTokenCreated; DELETE /admin/access-tokens/:id
+ Browser extension (Authorization: Bearer dsb_…, no cookie/CSRF; CORS for extension origins; only these routes):
+ POST /admin/ext/context ExtensionContextInput -> ExtensionContext
+ POST /admin/ext/accounts/:id/token {userToken} -> ExtensionTokenResult (verifies with DeepSeek, then syncs)
+ POST /admin/accounts/:id/sync; GET|POST /admin/keys; PATCH /admin/keys/:id; GET /admin/keys/:id/budget-history
  GET /admin/users -> User[]; POST /admin/users {username,password,displayName} -> User; PATCH /admin/users/:id {displayName?,password?} -> User
  GET /admin/notifications -> NotificationSettings; PUT /admin/notifications {enabled,domain?,appId?,appSecret?,chatId?,chatName?,dailyEnabled,dailyTime,timezone,anomalyEnabled?,anomalyMultiplier?,anomalyMinCost?} -> NotificationSettings
    (blank appSecret keeps current unless appId/domain changed; sends as the Feishu custom app's bot via tenant_access_token)
@@ -356,9 +407,10 @@ export interface SyncResult {
  POST /portal/lookup PortalLookupRequest -> PortalLookupResponse (keys matched by SHA-256 fingerprint of the full API key;
    a key imported by sync without a fingerprint is bound on first lookup after DeepSeek accepts it;
    accounts not synced in the last 5 minutes are synced from DeepSeek before answering, waiting up to 20 s)
- Portal Feishu notifications (apply to every key in apiKeys that resolves; only holders of a key can see/change its config):
- POST /portal/notifier {apiKeys} -> PortalNotifierState; PUT /portal/notifier {apiKeys,config:PortalNotifierInput} -> PortalNotifierState
+ Portal Feishu notifications (apply to every key in keyHashes that resolves; only holders of a key can see/change its config):
+ POST /portal/notifier {keyHashes} -> PortalNotifierState; PUT /portal/notifier {keyHashes,config:PortalNotifierInput} -> PortalNotifierState
  DELETE /portal/notifier {apiKeys} -> PortalNotifierState; POST /portal/notifier/chats {apiKeys,domain,appId,appSecret?} -> FeishuChat[]
  POST /portal/notifier/test {apiKeys} -> {ok:true}
  Errors: {error:string,code?:string}. No demo fallback on upstream errors. Date window is inclusive, timezone Asia/Shanghai by default.
  */
+export * from './keys.js';

@@ -62,6 +62,10 @@ CREATE TABLE IF NOT EXISTS budget_changes (
  note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_budget_changes_key ON budget_changes(key_id, created_at);
+CREATE TABLE IF NOT EXISTS access_tokens (
+ id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
+ user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, last_used_at TEXT
+);
 `);
 // Columns added after the first release; CREATE TABLE IF NOT EXISTS leaves existing tables as they were.
 function addColumn(table: string, column: string, definition: string): void {

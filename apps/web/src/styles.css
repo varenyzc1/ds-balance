@@ -2382,6 +2382,49 @@ tbody tr:hover {
   font-size: 12px;
 }
 
+/* ---------- browser extension settings ---------- */
+.extension-steps {
+  margin: 0 0 16px;
+  padding-left: 20px;
+  display: grid;
+  gap: 8px;
+  font-size: 13px;
+  line-height: 1.7;
+  color: var(--text-secondary);
+}
+.extension-steps code {
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--panel-soft);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+.button-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--primary);
+  font-weight: 500;
+}
+.token-list {
+  list-style: none;
+  margin: 12px 0 0;
+  padding: 0;
+}
+.token-list li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 0;
+  border-top: 1px solid var(--divider);
+}
+.token-list li > div {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
 /* ---------- period comparison, forecast, export, budget history ---------- */
 .usage-delta {
   margin: 8px 0 0;

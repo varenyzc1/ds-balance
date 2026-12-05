@@ -4,7 +4,7 @@ import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 import { errorHandler, serveSpa, useSecurityHeaders } from './http.js';
 import { portalRouter } from './portal.js';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { db, audit, transaction, getSetting, setSetting, type UserRow, type AccountRow } from './db.js';
 import { config } from './config.js';
 import {
@@ -22,7 +22,9 @@ import {
   createAdmin,
   createOwner,
   issueSession,
+  loadAccessToken,
   loadSession,
+  ACCESS_TOKEN_PREFIX,
   protectMutation,
   publicUser,
   requireAuth,
@@ -34,13 +36,21 @@ import {
   keyRows,
   publicAccount,
   publicKeys,
+  OFFICIAL_MASK,
   usageForKeys,
   dateInZone,
   addDays,
   validDate,
 } from './queries.js';
 import { credentials, syncAccount, syncAll, isSyncing } from './sync.js';
-import { DELETED_KEY_NAME, fetchOfficialKeys, fetchUsage, loginOfficial } from './deepseek.js';
+import {
+  DELETED_KEY_NAME,
+  fetchOfficialKeys,
+  fetchUsage,
+  loginOfficial,
+  normalizeUserToken,
+  officialMask,
+} from './deepseek.js';
 import {
   browserLoginStatus,
   browserLoginUnavailableReason,
@@ -56,8 +66,12 @@ import {
   checkAdminAlerts,
 } from './notifications.js';
 import type {
+  AccessToken,
+  AccessTokenCreated,
   AppSettings,
   BudgetChange,
+  ExtensionContext,
+  ExtensionTokenResult,
   OfficialKey,
   OfficialKeyUsage,
   OfficialUsageResponse,
@@ -93,7 +107,33 @@ const keyInput = z.object({
   alertThreshold: budget.optional(),
   enabled: z.boolean().optional(),
   budgetNote: z.string().trim().max(200).optional(),
+  // Full key bound by fingerprint, so it never has to leave the admin's browser.
+  apiKeyHash: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/)
+    .optional(),
+  apiKeyMask: z
+    .string()
+    .regex(/^.{6}\*{4}.{4}$/, '完整 Key 的掩码格式不正确')
+    .optional(),
 });
+/** The fingerprint and display mask to store for a key, from a full key or from a browser-made fingerprint. */
+function boundKey(input: {
+  apiKey?: string;
+  apiKeyHash?: string;
+  apiKeyMask?: string;
+}): { hash: string; masked: string; official: string } | null {
+  if (input.apiKey)
+    return {
+      hash: fingerprint(input.apiKey),
+      masked: maskKey(input.apiKey),
+      official: officialMask(input.apiKey),
+    };
+  if (!input.apiKeyHash && !input.apiKeyMask) return null;
+  if (!input.apiKeyHash || !input.apiKeyMask) throw new AppError(400, '绑定完整 Key 需要同时提供指纹和掩码');
+  const m = input.apiKeyMask;
+  return { hash: input.apiKeyHash, masked: `${m.slice(0, 3)}••••••${m.slice(-4)}`, official: m };
+}
 /** Appends to a key's budget history when its budget or alert threshold changed (or it was created). */
 function recordBudgetChange(
   keyId: string,
@@ -118,6 +158,32 @@ function recordBudgetChange(
 function verifyOwner(id: string | null | undefined): void {
   if (id && !db.prepare('SELECT id FROM users WHERE id=?').get(id))
     throw new AppError(400, '指定的用户不存在');
+}
+/** Refuses a full key that cannot be the official key it is bound to (its redacted form differs). */
+function verifyFullKey(maskedKey: string, bound: { official: string } | null): void {
+  if (bound && OFFICIAL_MASK.test(maskedKey) && bound.official !== maskedKey)
+    throw new AppError(400, `完整 Key 与官方显示的 ${maskedKey} 对不上，请确认粘贴的是这个 Key`);
+}
+/**
+ * The browser extension calls the admin API from its own origin with a bearer token and no cookies.
+ * Answer CORS for extension origins only; what a token may do is limited in loadAccessToken.
+ */
+function extensionCors(req: express.Request, res: express.Response, next: express.NextFunction): void {
+  const origin = req.get('origin');
+  if (origin && /^(chrome|moz)-extension:\/\/[a-z0-9-]+$/i.test(origin)) {
+    res.set({
+      'Access-Control-Allow-Origin': origin,
+      'Access-Control-Allow-Methods': 'GET, POST, PATCH',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type',
+      'Access-Control-Max-Age': '600',
+      Vary: 'Origin',
+    });
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+  }
+  next();
 }
 function verifyTrackingFrom(value: string): void {
   if (value > dateInZone() || value < addDays(dateInZone(), -365))
@@ -145,7 +211,7 @@ export function createApp() {
       message: { error: '请求过于频繁，请稍后重试' },
     }),
   );
-  api.use(loadSession, protectMutation);
+  api.use(loadAccessToken, loadSession, protectMutation);
   const loginLimiter = rateLimit({
     windowMs: 15 * 60000,
     limit: 20,
@@ -467,6 +533,159 @@ export function createApp() {
     res.json(result);
   });
   api.get('/admin/keys', (_req, res) => res.json(publicKeys(keyRows())));
+  // ---- browser extension ----
+  api.get('/admin/access-tokens', (req, res) => {
+    const rows = db
+      .prepare(
+        'SELECT id,name,created_at,last_used_at FROM access_tokens WHERE user_id=? ORDER BY created_at DESC',
+      )
+      .all(req.currentUser!.id) as {
+      id: string;
+      name: string;
+      created_at: string;
+      last_used_at: string | null;
+    }[];
+    res.json(
+      rows.map((row): AccessToken => ({
+        id: row.id,
+        name: row.name,
+        createdAt: row.created_at,
+        lastUsedAt: row.last_used_at,
+      })),
+    );
+  });
+  api.post('/admin/access-tokens', (req, res) => {
+    const { name } = z.object({ name: z.string().trim().min(1).max(60) }).parse(req.body);
+    const count = (
+      db.prepare('SELECT COUNT(*) AS n FROM access_tokens WHERE user_id=?').get(req.currentUser!.id) as {
+        n: number;
+      }
+    ).n;
+    if (count >= 20) throw new AppError(409, '最多保留 20 个插件令牌，请先撤销不用的');
+    const token = ACCESS_TOKEN_PREFIX + randomBytes(32).toString('base64url');
+    const created: AccessTokenCreated = {
+      id: randomUUID(),
+      name,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: null,
+      token,
+    };
+    db.prepare('INSERT INTO access_tokens VALUES (?,?,?,?,?,?)').run(
+      created.id,
+      name,
+      fingerprint(token),
+      req.currentUser!.id,
+      created.createdAt,
+      null,
+    );
+    audit(req.currentUser!.username, 'create_access_token', name);
+    res.status(201).json(created);
+  });
+  api.delete('/admin/access-tokens/:id', (req, res) => {
+    const row = db
+      .prepare('SELECT name FROM access_tokens WHERE id=? AND user_id=?')
+      .get(req.params.id as string, req.currentUser!.id) as { name: string } | undefined;
+    if (!row) throw new AppError(404, '令牌不存在');
+    db.prepare('DELETE FROM access_tokens WHERE id=?').run(req.params.id as string);
+    audit(req.currentUser!.username, 'revoke_access_token', row.name);
+    res.json({ ok: true });
+  });
+  api.post('/admin/ext/context', (req, res) => {
+    const input = z
+      .object({
+        tokenHash: z
+          .string()
+          .regex(/^[0-9a-f]{64}$/)
+          .optional(),
+        officialKeyNames: z.array(z.string().max(256)).max(500).optional(),
+      })
+      .parse(req.body ?? {});
+    const accounts = db
+      .prepare('SELECT * FROM accounts ORDER BY created_at')
+      .all() as unknown as AccountRow[];
+    const rows = keyRows();
+    let matched: AccountRow | undefined;
+    let matchedBy: ExtensionContext['matchedBy'] = null;
+    if (input.tokenHash) {
+      matched = accounts.find((account) => {
+        try {
+          const token = decrypt(account.user_token);
+          return !!token && fingerprint(token) === input.tokenHash;
+        } catch {
+          return false;
+        }
+      });
+      if (matched) matchedBy = 'token';
+    }
+    if (!matched && input.officialKeyNames?.length) {
+      // The account whose ledger shares the most official key names; a tie stays unmatched.
+      const names = new Set(input.officialKeyNames);
+      const scores = accounts
+        .map((account) => ({
+          account,
+          score: rows.filter((k) => k.account_id === account.id && names.has(k.official_key_name)).length,
+        }))
+        .filter((item) => item.score > 0)
+        .sort((a, b) => b.score - a.score);
+      if (scores.length && (scores.length === 1 || scores[0]!.score > scores[1]!.score)) {
+        matched = scores[0]!.account;
+        matchedBy = 'keys';
+      }
+    }
+    const context: ExtensionContext = {
+      user: { displayName: req.currentUser!.display_name },
+      accounts: accounts.map(publicAccount),
+      matchedAccountId: matched?.id ?? null,
+      matchedBy,
+      keys: matched ? publicKeys(rows.filter((k) => k.account_id === matched.id)) : [],
+      owners: (
+        db.prepare("SELECT id,display_name FROM users WHERE role='user' ORDER BY display_name").all() as {
+          id: string;
+          display_name: string;
+        }[]
+      ).map((u) => ({ id: u.id, displayName: u.display_name })),
+    };
+    res.json(context);
+  });
+  api.post('/admin/ext/accounts/:id/token', async (req, res) => {
+    const account = getAccount(req.params.id as string);
+    if (isSyncing(account.id)) throw new AppError(409, '该账号正在同步，请稍后再试');
+    const { userToken } = z.object({ userToken: z.string().max(16384) }).parse(req.body);
+    const token = normalizeUserToken(userToken);
+    if (!token) throw new AppError(400, '没有读到有效的官方登录 Token，请先在官网登录');
+    if (config.demo) throw new AppError(400, '演示模式不连接 DeepSeek，也不会保存官方 Token');
+    let official: OfficialKey[];
+    try {
+      // Reading the key list proves the token works and shows which official account it belongs to.
+      official = await fetchOfficialKeys({ userToken: token });
+    } catch (error) {
+      throw new AppError(
+        400,
+        `DeepSeek 没有接受这个登录：${error instanceof Error ? error.message : '验证失败'}`,
+      );
+    }
+    const ledger = keyRows()
+      .filter((k) => k.account_id === account.id)
+      .map((k) => k.official_key_name);
+    const names = new Set(official.map((k) => k.name));
+    if (ledger.length && !ledger.some((name) => names.has(name)))
+      throw new AppError(
+        409,
+        `当前登录的官方账号里没有「${account.name}」已登记的任何 Key，看起来不是同一个账号，已取消更新`,
+      );
+    const kept = keptApiKey(account, true);
+    db.prepare('UPDATE accounts SET user_token=?,api_key=?,masked_key=? WHERE id=?').run(
+      encrypt(token),
+      kept.encrypted,
+      kept.masked,
+      account.id,
+    );
+    audit(req.currentUser!.username, 'update_account_token', `更新官方登录 Token：${account.name}`);
+    const sync = await syncAccount(account.id);
+    await checkAdminAlerts();
+    const result: ExtensionTokenResult = { account: publicAccount(getAccount(account.id)), sync };
+    res.json(result);
+  });
   api.get('/admin/keys/:id/budget-history', (req, res) => {
     const key = getKey(req.params.id as string);
     const rows = db
@@ -499,6 +718,7 @@ export function createApp() {
     if (isSyncing(input.accountId)) throw new AppError(409, '请等待账号同步结束后添加 key');
     verifyOwner(input.ownerId);
     const id = randomUUID();
+    const bound = boundKey(input);
     const limits = { budget: money(input.budget), threshold: money(input.alertThreshold ?? 10) };
     transaction(() => {
       db.prepare(
@@ -508,8 +728,8 @@ export function createApp() {
         input.accountId,
         input.name,
         input.officialKeyName,
-        input.apiKey ? fingerprint(input.apiKey) : null,
-        input.apiKey ? maskKey(input.apiKey) : '未提供完整 key',
+        bound?.hash ?? null,
+        bound?.masked ?? '未提供完整 key',
         input.ownerId || null,
         limits.budget,
         input.enabled === false ? 0 : 1,
@@ -526,6 +746,8 @@ export function createApp() {
     if (isSyncing(key.account_id)) throw new AppError(409, '请等待账号同步结束后修改 key');
     const input = keyInput.partial().parse(req.body);
     verifyOwner(input.ownerId);
+    const bound = boundKey(input);
+    verifyFullKey(key.masked_key, bound);
     if (input.accountId && input.accountId !== key.account_id)
       throw new AppError(400, '请删除后重新创建以更换所属账号');
     if (
@@ -544,8 +766,8 @@ export function createApp() {
       ).run(
         input.name ?? key.name,
         input.officialKeyName ?? key.official_key_name,
-        input.apiKey ? fingerprint(input.apiKey) : key.key_hash,
-        input.apiKey ? maskKey(input.apiKey) : key.masked_key,
+        bound?.hash ?? key.key_hash,
+        bound?.masked ?? key.masked_key,
         input.ownerId === undefined ? key.owner_id : input.ownerId,
         limits.budget,
         input.enabled === undefined ? key.enabled : Number(input.enabled),
@@ -682,6 +904,7 @@ export function createApp() {
     ),
   );
   api.use((_req, _res, next) => next(new AppError(404, '接口不存在')));
+  app.use('/api/admin', extensionCors);
   app.use('/api', api);
   // Admin app under /admin, user portal at the site root.
   serveSpa(app, config.webDist, '/admin');

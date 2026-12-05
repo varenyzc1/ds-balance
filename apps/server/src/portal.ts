@@ -18,16 +18,22 @@ import { config } from './config.js';
 import { addDays, dateInZone, forecasts, keyRowsByHash, usageForKeys, validDate } from './queries.js';
 import { AppError, amount, fingerprint } from './security.js';
 const date = z.string().refine(validDate, '日期无效');
-const lookupInput = z.object({
-  apiKeys: z
-    .array(z.string().trim().min(10).max(512))
-    .min(1, '请至少填写一个 API Key')
-    .max(20, '一次最多查询 20 个 Key'),
-  from: date.optional(),
-  to: date.optional(),
-  keyId: z.string().max(64).optional(),
-  currency: z.enum(['CNY', 'USD']).optional(),
-});
+const keyHash = z.string().regex(/^[0-9a-f]{64}$/, 'Key 指纹格式不正确');
+const rawKeys = z.array(z.string().trim().min(10).max(512)).max(20, '一次最多查询 20 个 Key');
+const hashList = z.array(keyHash).max(20, '一次最多查询 20 个 Key');
+const lookupInput = z
+  .object({
+    keyHashes: hashList.optional(),
+    keyMasks: z.array(z.string().max(32)).max(20).optional(),
+    // Full keys: only for a one-time binding of sync-imported keys (or from older clients).
+    apiKeys: rawKeys.optional(),
+    from: date.optional(),
+    to: date.optional(),
+    keyId: z.string().max(64).optional(),
+    currency: z.enum(['CNY', 'USD']).optional(),
+  })
+  .refine((v) => (v.keyHashes ?? v.apiKeys ?? []).length > 0, '请至少填写一个 API Key');
+const OFFICIAL_MASK = /^.{6}\*{4}.{4}$/;
 function portalKey(row: KeyRow, forecast: PortalKey['forecast']): PortalKey {
   return {
     id: row.id,
@@ -163,24 +169,36 @@ export function portalRouter() {
   api.post('/lookup', async (req, res) => {
     if (req.get('sec-fetch-site') === 'cross-site') throw new AppError(403, '请求来源不被允许');
     const input = lookupInput.parse(req.body);
-    const submitted = input.apiKeys.map((key) => key.trim());
-    const hashes = submitted.map((key) => fingerprint(key));
+    // Full keys are used for binding only and never kept; everything else works on fingerprints.
+    const submitted = (input.apiKeys ?? []).map((key) => key.trim());
+    const rawByHash = new Map(submitted.map((key) => [fingerprint(key), key]));
+    const hashes = input.keyHashes ?? submitted.map((key) => fingerprint(key));
+    const masks = input.keyHashes ? (input.keyMasks ?? []) : submitted.map(officialMask);
     let rows = keyRowsByHash([...new Set(hashes)]);
     const known = new Set(rows.map((row) => row.key_hash));
     const unverified = new Set<string>();
-    const pending = [...new Map(submitted.map((key, i) => [hashes[i]!, key])).entries()].filter(
-      ([hash]) => !known.has(hash),
-    );
+    const pending = [...rawByHash.entries()].filter(([hash]) => hashes.includes(hash) && !known.has(hash));
     if (pending.length && (await bindImportedKeys(pending, req.ip || 'unknown', unverified)))
       rows = keyRowsByHash([...new Set(hashes)]);
     // Refresh the ledger from DeepSeek when it is stale, then read the keys again with the new usage.
     const synced = rows.length ? await refreshAccounts(rows.map((row) => row.account_id)) : true;
     if (rows.length) rows = keyRowsByHash([...new Set(hashes)]);
     const byHash = new Map(rows.map((row) => [row.key_hash!, row]));
-    const results = hashes.map((hash) => {
+    const bindable = db.prepare('SELECT COUNT(*) AS n FROM api_keys WHERE key_hash IS NULL AND masked_key=?');
+    const results = hashes.map((hash, i) => {
       const row = byHash.get(hash);
       if (row) return { status: 'ok' as const, keyId: row.id };
-      return { status: unverified.has(hash) ? ('unverified' as const) : ('unknown' as const), keyId: null };
+      if (unverified.has(hash)) return { status: 'unverified' as const, keyId: null };
+      // Tell the client a full key is worth sending once, instead of sending every key on every lookup.
+      const mask = masks[i];
+      if (
+        !rawByHash.has(hash) &&
+        mask &&
+        OFFICIAL_MASK.test(mask) &&
+        (bindable.get(mask) as { n: number }).n === 1
+      )
+        return { status: 'bindable' as const, keyId: null };
+      return { status: 'unknown' as const, keyId: null };
     });
     // Holding the full key is the authority; the admin 「监控」 switch only controls alerts.
     const visible = rows;
@@ -209,7 +227,6 @@ export function portalRouter() {
     res.json(response);
   });
   // ---- Feishu notifications for the visitor's own keys ----
-  const apiKeys = lookupInput.shape.apiKeys;
   const feishuLimiter = rateLimit({
     windowMs: 15 * 60000,
     limit: 20,
@@ -217,11 +234,17 @@ export function portalRouter() {
     legacyHeaders: false,
     message: { error: '飞书请求过于频繁，请稍后重试' },
   });
-  /** Ids of the keys whose full value was sent; configs of other keys are never touched. */
+  /** Ids of the keys whose fingerprint (or full value) was sent; configs of other keys are never touched. */
   function provenKeys(req: express.Request): string[] {
     if (req.get('sec-fetch-site') === 'cross-site') throw new AppError(403, '请求来源不被允许');
-    const keys = apiKeys.parse(req.body?.apiKeys);
-    const ids = keyRowsByHash([...new Set(keys.map((key) => fingerprint(key.trim())))]).map((row) => row.id);
+    const hashes =
+      req.body?.keyHashes !== undefined
+        ? hashList.min(1, '请至少填写一个 API Key').parse(req.body.keyHashes)
+        : rawKeys
+            .min(1, '请至少填写一个 API Key')
+            .parse(req.body?.apiKeys)
+            .map((key) => fingerprint(key.trim()));
+    const ids = keyRowsByHash([...new Set(hashes)]).map((row) => row.id);
     if (!ids.length) throw new AppError(404, '没有找到可配置的 Key，请先在上方查询到自己的 Key');
     return ids;
   }

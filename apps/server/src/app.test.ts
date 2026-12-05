@@ -8,6 +8,8 @@ const temp = mkdtempSync(path.join(os.tmpdir(), 'ds-balance-test-'));
 process.env.DATA_DIR = temp;
 process.env.DEMO_MODE = 'false';
 const { createApp } = await import('./app.js');
+const { fingerprint } = await import('./security.js');
+const { keyFingerprint, officialKeyMask } = await import('@ds-balance/shared');
 const { db } = await import('./db.js');
 const { dateInZone } = await import('./queries.js');
 const { syncAccount } = await import('./sync.js');
@@ -692,6 +694,127 @@ test('user portal binds a sync-imported key (no fingerprint) after DeepSeek acce
   }
 });
 
+test('full keys can stay in the browser: lookups, notifier and binding work on fingerprints', async () => {
+  const portal = supertest(app);
+  const alice = 'sk-alice-secret-key-54321';
+  // The browser-side fingerprint is the one the server stores.
+  assert.equal(keyFingerprint(alice), fingerprint(alice));
+  assert.equal(keyFingerprint(` ${alice} `), fingerprint(alice));
+  const found = (
+    await portal
+      .post('/api/portal/lookup')
+      .send({ keyHashes: [keyFingerprint(alice), keyFingerprint('sk-not-registered-anywhere-1')] })
+      .expect(200)
+  ).body;
+  assert.deepEqual(
+    found.results.map((r: { status: string }) => r.status),
+    ['ok', 'unknown'],
+  );
+  assert.equal(found.keys[0].name, 'Alice的key');
+  await portal
+    .post('/api/portal/lookup')
+    .send({ keyHashes: ['not-a-hash'] })
+    .expect(400);
+  await portal.post('/api/portal/lookup').send({ keyHashes: [] }).expect(400);
+  await portal
+    .post('/api/portal/notifier')
+    .send({ keyHashes: [keyFingerprint(alice)] })
+    .expect(200);
+
+  // A sync-imported key: the fingerprint alone says 「bindable」, so the browser sends the key once.
+  const accountId = (
+    db.prepare("SELECT account_id AS id FROM api_keys WHERE name='Alice的key'").get() as { id: string }
+  ).id;
+  const real = 'sk-h4sh0000000000000000000000007777';
+  db.prepare(
+    `INSERT INTO api_keys (id,account_id,name,official_key_name,key_hash,masked_key,budget,enabled,alert_threshold,created_at)
+     VALUES ('imported-hash',?,'导入的Key2','imported-hash',NULL,?,0,0,0,?)`,
+  ).run(accountId, officialKeyMask(real), new Date().toISOString());
+  const upstream = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (String(input) === 'https://api.deepseek.com/user/balance') {
+      calls++;
+      const ok = new Headers(init?.headers).get('authorization') === `Bearer ${real}`;
+      return new Response('{}', { status: ok ? 200 : 401 });
+    }
+    return upstream(input, init);
+  }) as typeof fetch;
+  try {
+    const byHash = { keyHashes: [keyFingerprint(real)], keyMasks: [officialKeyMask(real)] };
+    const first = (await portal.post('/api/portal/lookup').send(byHash).expect(200)).body;
+    assert.equal(first.results[0].status, 'bindable');
+    assert.equal(calls, 0, 'a fingerprint alone never reaches DeepSeek');
+    const bound = (
+      await portal
+        .post('/api/portal/lookup')
+        .send({ ...byHash, apiKeys: [real] })
+        .expect(200)
+    ).body;
+    assert.equal(bound.results[0].status, 'ok');
+    assert.equal(
+      (await portal.post('/api/portal/lookup').send(byHash).expect(200)).body.results[0].status,
+      'ok',
+    );
+    // Without a matching mask the server does not invite a full key.
+    const other = 'sk-zzzz0000000000000000000000001111';
+    const stranger = (
+      await portal
+        .post('/api/portal/lookup')
+        .send({ keyHashes: [keyFingerprint(other)], keyMasks: [officialKeyMask(other)] })
+        .expect(200)
+    ).body;
+    assert.equal(stranger.results[0].status, 'unknown');
+  } finally {
+    globalThis.fetch = upstream;
+    db.prepare("DELETE FROM api_keys WHERE id='imported-hash'").run();
+  }
+
+  // Admin binding by fingerprint: the mask must match DeepSeek's, and the key itself is never sent.
+  db.prepare(
+    `INSERT INTO api_keys (id,account_id,name,official_key_name,key_hash,masked_key,budget,enabled,alert_threshold,created_at)
+     VALUES ('admin-hash',?,'管理员绑定','admin-hash',NULL,'sk-adm****4444',0,1,0,?)`,
+  ).run(accountId, new Date().toISOString());
+  try {
+    const full = 'sk-adm1000000000000000000000004444';
+    await admin
+      .patch('/api/admin/keys/admin-hash')
+      .set('X-CSRF-Token', adminCsrf)
+      .send({
+        apiKeyHash: keyFingerprint('sk-xyz1000000000000000000000004444'),
+        apiKeyMask: officialKeyMask('sk-xyz1000000000000000000000004444'),
+      })
+      .expect(400);
+    await admin
+      .patch('/api/admin/keys/admin-hash')
+      .set('X-CSRF-Token', adminCsrf)
+      .send({ apiKeyHash: keyFingerprint(full) })
+      .expect(400);
+    await admin
+      .patch('/api/admin/keys/admin-hash')
+      .set('X-CSRF-Token', adminCsrf)
+      .send({ apiKeyHash: keyFingerprint(full), apiKeyMask: officialKeyMask(full) })
+      .expect(200);
+    const row = db.prepare("SELECT key_hash, masked_key FROM api_keys WHERE id='admin-hash'").get() as {
+      key_hash: string;
+      masked_key: string;
+    };
+    assert.equal(row.key_hash, fingerprint(full));
+    assert.equal(row.masked_key, 'sk-••••••4444');
+    assert.equal(
+      (
+        await portal
+          .post('/api/portal/lookup')
+          .send({ keyHashes: [keyFingerprint(full)] })
+          .expect(200)
+      ).body.results[0].status,
+      'ok',
+    );
+  } finally {
+    db.prepare("DELETE FROM api_keys WHERE id='admin-hash'").run();
+  }
+});
+
 test('user portal syncs a stale account from DeepSeek before answering, at most once per 5 minutes', async () => {
   const portal = supertest(app);
   const key = db
@@ -1101,4 +1224,145 @@ test('keys carry a spending forecast, usage a previous period, and budget change
       anomalyEnabled: false,
     })
     .expect(200);
+});
+
+test('browser-extension tokens reach only the extension routes, without cookies or CSRF', async () => {
+  const { fingerprint, decrypt } = await import('./security.js');
+  const created = await admin
+    .post('/api/admin/access-tokens')
+    .set('X-CSRF-Token', adminCsrf)
+    .send({ name: '我的 Chrome' })
+    .expect(201);
+  const token = created.body.token as string;
+  assert.match(token, /^dsb_[A-Za-z0-9_-]{40,}$/);
+  const listed = (await admin.get('/api/admin/access-tokens').expect(200)).body;
+  assert.equal(listed.length, 1);
+  assert.ok(!JSON.stringify(listed).includes(token), 'the secret is shown once, never listed');
+  assert.ok(
+    !(db.prepare('SELECT token_hash FROM access_tokens').get() as { token_hash: string }).token_hash.includes(
+      token,
+    ),
+  );
+
+  const ext = supertest(app);
+  const bearer = { Authorization: `Bearer ${token}` };
+  const keys = (await ext.get('/api/admin/keys').set(bearer).expect(200)).body;
+  assert.ok(keys.length > 0);
+  // Anything outside the extension routes needs a real admin session.
+  await ext.get('/api/admin/settings').set(bearer).expect(403);
+  await ext.get('/api/admin/access-tokens').set(bearer).expect(403);
+  await ext.post('/api/admin/access-tokens').set(bearer).send({ name: 'x' }).expect(403);
+  await ext.get('/api/auth/me').set(bearer).expect(403);
+  await ext
+    .get('/api/admin/keys')
+    .set({ Authorization: 'Bearer dsb_not-a-real-token-1234567890' })
+    .expect(401);
+  await ext.get('/api/admin/keys').set({ Authorization: 'Basic abc' }).expect(401);
+
+  // CORS answers extension origins only.
+  const preflight = await ext
+    .options('/api/admin/ext/context')
+    .set('Origin', 'chrome-extension://abcdefghijklmnop')
+    .set('Access-Control-Request-Method', 'POST')
+    .expect(204);
+  assert.equal(preflight.headers['access-control-allow-origin'], 'chrome-extension://abcdefghijklmnop');
+  assert.match(preflight.headers['access-control-allow-headers'], /Authorization/);
+  const foreign = await ext.get('/api/admin/keys').set(bearer).set('Origin', 'https://evil.example');
+  assert.equal(foreign.headers['access-control-allow-origin'], undefined);
+
+  // Context: matched by the hash of the page's login token, else by official key names.
+  const main = db.prepare("SELECT id,user_token FROM accounts WHERE name='主账号'").get() as {
+    id: string;
+    user_token: string;
+  };
+  const byToken = (
+    await ext
+      .post('/api/admin/ext/context')
+      .set(bearer)
+      .set('Origin', 'chrome-extension://abcdefghijklmnop')
+      .send({ tokenHash: fingerprint(decrypt(main.user_token)) })
+      .expect(200)
+  ).body;
+  assert.equal(byToken.matchedAccountId, main.id);
+  assert.equal(byToken.matchedBy, 'token');
+  assert.ok(byToken.keys.some((k: { officialKeyName: string }) => k.officialKeyName === 'alice-main'));
+  assert.ok(byToken.keys.every((k: { accountId: string }) => k.accountId === main.id));
+  assert.ok(Array.isArray(byToken.owners));
+  assert.ok(!JSON.stringify(byToken).includes(secretToken));
+  const byNames = (
+    await ext
+      .post('/api/admin/ext/context')
+      .set(bearer)
+      .send({ tokenHash: 'f'.repeat(64), officialKeyNames: ['alice-main', 'something-else'] })
+      .expect(200)
+  ).body;
+  assert.equal(byNames.matchedAccountId, main.id);
+  assert.equal(byNames.matchedBy, 'keys');
+  const none = (
+    await ext
+      .post('/api/admin/ext/context')
+      .set(bearer)
+      .send({ tokenHash: 'e'.repeat(64) })
+  ).body;
+  assert.equal(none.matchedAccountId, null);
+  assert.deepEqual(none.keys, []);
+
+  // Saving the page's login: verified against DeepSeek, refused for an unrelated account, then synced.
+  const forecastAccount = db.prepare("SELECT id FROM accounts WHERE id='acct-forecast'").get() as {
+    id: string;
+  };
+  const wrong = await ext
+    .post(`/api/admin/ext/accounts/${forecastAccount.id}/token`)
+    .set(bearer)
+    .send({ userToken: 'fresh-login-token-from-page' })
+    .expect(409);
+  assert.match(wrong.body.error, /不是同一个账号/);
+  await ext.post(`/api/admin/ext/accounts/${main.id}/token`).set(bearer).send({ userToken: ' ' }).expect(400);
+  const saved = (
+    await ext
+      .post(`/api/admin/ext/accounts/${main.id}/token`)
+      .set(bearer)
+      .send({ userToken: JSON.stringify({ value: 'fresh-login-token-from-page' }) })
+      .expect(200)
+  ).body;
+  assert.equal(saved.sync.ok, true);
+  assert.equal(saved.account.syncStatus, 'ok');
+  assert.ok(!JSON.stringify(saved).includes('fresh-login-token-from-page'));
+  const stored = db.prepare('SELECT user_token FROM accounts WHERE id=?').get(main.id) as {
+    user_token: string;
+  };
+  assert.equal(decrypt(stored.user_token), 'fresh-login-token-from-page');
+  const auditRows = (await admin.get('/api/admin/audit')).body as { actor: string; action: string }[];
+  assert.ok(auditRows.some((a) => a.action === 'update_account_token' && a.actor === 'admin（插件）'));
+
+  // Binding a full key: it has to fit the official redacted form shown for that key.
+  const imported = db
+    .prepare("SELECT id,masked_key FROM api_keys WHERE official_key_name='auto-imported'")
+    .get() as {
+    id: string;
+    masked_key: string;
+  };
+  assert.equal(imported.masked_key, 'sk-aut****auto');
+  const mismatch = await ext
+    .patch(`/api/admin/keys/${imported.id}`)
+    .set(bearer)
+    .send({ apiKey: 'sk-another-key-entirely-9999' })
+    .expect(400);
+  assert.match(mismatch.body.error, /对不上/);
+  await ext
+    .patch(`/api/admin/keys/${imported.id}`)
+    .set(bearer)
+    .send({ apiKey: 'sk-autimported-full-secret-auto', budget: 20, budgetNote: '插件里分配' })
+    .expect(200);
+  const history = (await ext.get(`/api/admin/keys/${imported.id}/budget-history`).set(bearer).expect(200))
+    .body;
+  assert.equal(history[0].actor, 'admin（插件）');
+  assert.equal(history[0].note, '插件里分配');
+
+  // Revoked tokens stop working at once.
+  await admin
+    .delete(`/api/admin/access-tokens/${created.body.id}`)
+    .set('X-CSRF-Token', adminCsrf)
+    .expect(200);
+  await ext.get('/api/admin/keys').set(bearer).expect(401);
 });

@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Bell, CircleAlert, Eye, EyeOff, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { keyFingerprint, officialKeyMask } from '@ds-balance/shared';
 import type {
   FeishuChat,
   PortalKey,
@@ -38,24 +39,57 @@ import './styles.css';
 
 const STORAGE = 'ds-balance.portal.keys';
 const MAX_KEYS = 20;
-type KeyEntryState = { key: string; hidden: boolean };
+/**
+ * A key as the portal keeps it: its fingerprint (what the server matches), how to show it, and the
+ * official mask the server uses to tell whether a one-time binding is possible. Never the key itself.
+ */
+type KeyEntryState = { hash: string; masked: string; official: string; hidden: boolean };
 type Lookup = {
-  apiKeys: string[];
+  hashes: string[];
   data: PortalLookupResponse | null;
   loading: boolean;
   error: string;
 };
-
+/**
+ * Full keys typed in this tab, by fingerprint, kept in memory only: a sync-imported key has to be
+ * verified with DeepSeek once before it is bound, and only that one request carries the full key.
+ */
+const typedKeys = new Map<string, string>();
+const mask = (key: string) => (key.length > 12 ? `${key.slice(0, 5)}••••${key.slice(-4)}` : '••••');
+function entryFor(key: string, hidden = false): KeyEntryState {
+  const trimmed = key.trim();
+  const hash = keyFingerprint(trimmed);
+  typedKeys.set(hash, trimmed);
+  return { hash, masked: mask(trimmed), official: officialKeyMask(trimmed), hidden };
+}
+/** Whether storage still held full keys from an older version; they are rewritten as fingerprints. */
+let legacyStorage = false;
 function loadSaved(): KeyEntryState[] {
   try {
     const value = JSON.parse(localStorage.getItem(STORAGE) || '[]');
     if (!Array.isArray(value)) return [];
     return value
       .flatMap<KeyEntryState>((entry: unknown) => {
-        if (typeof entry === 'string') return [{ key: entry, hidden: false }];
-        if (!entry || typeof entry !== 'object' || !('key' in entry) || typeof entry.key !== 'string')
-          return [];
-        return [{ key: entry.key, hidden: 'hidden' in entry && entry.hidden === true }];
+        if (typeof entry === 'string') {
+          legacyStorage = true;
+          return [entryFor(entry)];
+        }
+        if (!entry || typeof entry !== 'object') return [];
+        const hidden = 'hidden' in entry && entry.hidden === true;
+        if ('key' in entry && typeof entry.key === 'string') {
+          legacyStorage = true;
+          return [entryFor(entry.key, hidden)];
+        }
+        const e = entry as Partial<KeyEntryState>;
+        if (typeof e.hash !== 'string' || !/^[0-9a-f]{64}$/.test(e.hash)) return [];
+        return [
+          {
+            hash: e.hash,
+            masked: typeof e.masked === 'string' ? e.masked : '••••',
+            official: typeof e.official === 'string' ? e.official : '',
+            hidden,
+          },
+        ];
       })
       .slice(0, MAX_KEYS);
   } catch {
@@ -70,7 +104,6 @@ function save(entries: KeyEntryState[], remember: boolean) {
     /* storage blocked: keys stay in memory for this tab only */
   }
 }
-const mask = (key: string) => (key.length > 12 ? `${key.slice(0, 5)}••••${key.slice(-4)}` : '••••');
 /** One key per line; also accepts commas or spaces between keys. */
 const parseKeys = (text: string) =>
   text
@@ -81,6 +114,7 @@ const statusText: Record<PortalKeyStatus, string> = {
   ok: '已找到',
   unknown: '未登记',
   unverified: '暂未验证',
+  bindable: '需重新填写',
 };
 
 function KeyEntry({
@@ -97,7 +131,9 @@ function KeyEntry({
   function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const text = String(new FormData(e.currentTarget).get('keys') || '');
-    const keys = parseKeys(text).filter((k, i, all) => all.indexOf(k) === i && !existing.includes(k));
+    const keys = parseKeys(text).filter(
+      (k, i, all) => all.indexOf(k) === i && !existing.includes(keyFingerprint(k)),
+    );
     if (!keys.length) return setError('请填写至少一个新的 API Key');
     if (keys.some((k) => k.length < 10)) return setError('API Key 格式不正确，请粘贴完整的 sk- 开头的 Key');
     if (existing.length + keys.length > MAX_KEYS) return setError(`最多添加 ${MAX_KEYS} 个 Key`);
@@ -189,42 +225,60 @@ function Report({
   const [lookup, setLookup] = useState<Lookup | null>(null);
   const [tick, setTick] = useState(0);
   const [adding, setAdding] = useState(false);
-  const visibleKeys = entries.filter(({ hidden }) => !hidden).map(({ key }) => key);
-  const visibleSignature = JSON.stringify(visibleKeys);
+  const visible = entries.filter(({ hidden }) => !hidden);
+  const visibleSignature = visible.map((e) => e.hash).join(',');
   // Keep the array identity stable unless the queried keys actually change, so removing or
   // re-saving hidden keys does not trigger another lookup.
-  const apiKeys = useMemo(() => visibleKeys, [visibleSignature]);
-  const current = lookup?.apiKeys === apiKeys ? lookup : null;
+  const queried = useMemo(() => visible, [visibleSignature]);
+  const hashes = useMemo(() => queried.map((e) => e.hash), [queried]);
+  const current = lookup?.hashes === hashes ? lookup : null;
   const data = current?.data ?? null;
   const error = current?.error ?? '';
-  const loading = apiKeys.length > 0 && (current?.loading ?? true);
+  const loading = hashes.length > 0 && (current?.loading ?? true);
   useEffect(() => {
-    if (!apiKeys.length) return;
+    if (!hashes.length) return;
     const controller = new AbortController();
     setLookup((previous) => ({
-      apiKeys,
-      data: previous?.apiKeys === apiKeys ? previous.data : null,
+      hashes,
+      data: previous?.hashes === hashes ? previous.data : null,
       loading: true,
       error: '',
     }));
-    const body: PortalLookupRequest = { apiKeys, from: range.from, to: range.to };
+    const body: PortalLookupRequest = {
+      keyHashes: hashes,
+      keyMasks: queried.map((e) => e.official),
+      from: range.from,
+      to: range.to,
+    };
     if (keyId) body.keyId = keyId;
     if (currency) body.currency = currency;
-    api<PortalLookupResponse>('/portal/lookup', 'POST', body, controller.signal)
+    const lookupOnce = (extra: Partial<PortalLookupRequest> = {}) =>
+      api<PortalLookupResponse>('/portal/lookup', 'POST', { ...body, ...extra }, controller.signal);
+    (async () => {
+      let result = await lookupOnce();
+      // Only keys the server can bind, and only if typed in this tab, are sent in full, once.
+      const toBind = hashes.filter((h, i) => result.results[i]?.status === 'bindable' && typedKeys.has(h));
+      if (toBind.length) {
+        result = await lookupOnce({ apiKeys: toBind.map((h) => typedKeys.get(h)!) });
+        for (const h of toBind)
+          if (result.results[hashes.indexOf(h)]?.status !== 'unverified') typedKeys.delete(h);
+      }
+      return result;
+    })()
       .then((result) => {
-        if (!controller.signal.aborted) setLookup({ apiKeys, data: result, loading: false, error: '' });
+        if (!controller.signal.aborted) setLookup({ hashes, data: result, loading: false, error: '' });
       })
       .catch((e: Error) => {
         if (controller.signal.aborted) return;
         setLookup((previous) => ({
-          apiKeys,
-          data: previous?.apiKeys === apiKeys ? previous.data : null,
+          hashes,
+          data: previous?.hashes === hashes ? previous.data : null,
           loading: false,
           error: e.message,
         }));
       });
     return () => controller.abort();
-  }, [apiKeys, range, keyId, currency, tick]);
+  }, [hashes, queried, range, keyId, currency, tick]);
   const firstUsageDate = data?.firstUsageDate ?? null;
   useEffect(() => {
     if (range.preset !== 'all' || !data) return;
@@ -245,19 +299,20 @@ function Report({
     .sort()[0];
   const usage = data?.usage ?? null;
   const found = data?.keys.length ?? 0;
-  const resultByKey = new Map(apiKeys.map((key, index) => [key, data?.results[index]]));
-  const remove = (key: string) => {
+  const resultByHash = new Map(hashes.map((hash, index) => [hash, data?.results[index]]));
+  const remove = (hash: string) => {
     setKeyId('');
+    typedKeys.delete(hash);
     onChange(
-      entries.filter((entry) => entry.key !== key),
+      entries.filter((entry) => entry.hash !== hash),
       remember,
     );
   };
-  const toggle = ({ key, hidden }: KeyEntryState) => {
-    const lookedUp = lookup?.data?.results[lookup.apiKeys.indexOf(key)];
+  const toggle = ({ hash, hidden }: KeyEntryState) => {
+    const lookedUp = lookup?.data?.results[lookup.hashes.indexOf(hash)];
     if (!hidden && keyId && (!lookup?.data || lookedUp?.keyId === keyId)) setKeyId('');
     onChange(
-      entries.map((entry) => (entry.key === key ? { key, hidden: !hidden } : entry)),
+      entries.map((entry) => (entry.hash === hash ? { ...entry, hidden: !hidden } : entry)),
       remember,
     );
   };
@@ -275,9 +330,9 @@ function Report({
           <ThemePicker />
           <button
             className="icon-button"
-            title={apiKeys.length ? '刷新' : '当前没有参与查询的 Key'}
+            title={hashes.length ? '刷新' : '当前没有参与查询的 Key'}
             aria-label="刷新"
-            disabled={!apiKeys.length}
+            disabled={!hashes.length}
             onClick={() => setTick((n) => n + 1)}
           >
             <RefreshCw size={17} className={loading ? 'spin' : ''} />
@@ -306,18 +361,17 @@ function Report({
               <KeyRound size={16} /> 我的 API Key
             </h2>
             <span className="muted small">
-              {entries.length} 个{apiKeys.length < entries.length && ` · ${apiKeys.length} 个参与查询`}
+              {entries.length} 个{hashes.length < entries.length && ` · ${hashes.length} 个参与查询`}
               {remember ? ' · 已保存在本浏览器' : ' · 未保存，关闭页面后需重新填写'}
             </span>
           </div>
           <ul className="portal-key-list">
             {entries.map((entry) => {
-              const { key, hidden } = entry;
-              const result = resultByKey.get(key);
+              const { hash, hidden, masked } = entry;
+              const result = resultByHash.get(hash);
               const row = data?.keys.find((k) => k.id === result?.keyId);
-              const masked = mask(key);
               return (
-                <li key={key} className={hidden ? 'key-hidden' : undefined}>
+                <li key={hash} className={hidden ? 'key-hidden' : undefined}>
                   <button
                     type="button"
                     className="icon-button portal-key-visibility"
@@ -344,7 +398,7 @@ function Report({
                     className="icon-button"
                     aria-label={`移除 ${masked}`}
                     title="移除"
-                    onClick={() => remove(key)}
+                    onClick={() => remove(hash)}
                   >
                     <Trash2 size={15} />
                   </button>
@@ -356,17 +410,18 @@ function Report({
             <p className="muted small portal-hint">
               「未登记」：团队账号里找不到这个 Key。请确认粘贴的是完整
               Key；确认无误的话，请联系管理员在管理端「Key 与预算」中为它填写完整 API
-              Key。「暂未验证」：暂时无法向 DeepSeek 验证，请稍后点右上角刷新。
+              Key。「暂未验证」：暂时无法向 DeepSeek 验证，请稍后点右上角刷新。「需重新填写」：这个 Key
+              第一次查询要向 DeepSeek 验证，而本浏览器只保存了它的指纹，请移除后重新粘贴一次完整 Key。
             </p>
           )}
           <div className="portal-key-actions">
             {adding ? (
               <KeyEntry
                 first={false}
-                existing={entries.map(({ key }) => key)}
+                existing={entries.map(({ hash }) => hash)}
                 onAdd={(added) => {
                   setAdding(false);
-                  onChange([...entries, ...added.map((key) => ({ key, hidden: false }))], remember);
+                  onChange([...entries, ...added.map((key) => entryFor(key))], remember);
                 }}
               />
             ) : (
@@ -400,7 +455,7 @@ function Report({
             <button onClick={() => setTick((n) => n + 1)}>重试</button>
           </div>
         )}
-        {!apiKeys.length ? (
+        {!hashes.length ? (
           <Empty title="所有 Key 已隐藏" text="点击任意 Key 前的眼睛图标，即可恢复查询。" />
         ) : loading && !data ? (
           <Loading />
@@ -597,7 +652,7 @@ function Report({
                   </div>
                 ))}
               </section>
-              <FeishuPanel apiKeys={apiKeys} found={data.keys} />
+              <FeishuPanel keyHashes={hashes} found={data.keys} />
             </>
           )
         )}
@@ -610,7 +665,7 @@ function Report({
 }
 
 /** The visitor's own Feishu app sends alerts and daily reports for the keys found above. */
-function FeishuPanel({ apiKeys, found }: { apiKeys: string[]; found: PortalKey[] }) {
+function FeishuPanel({ keyHashes, found }: { keyHashes: string[]; found: PortalKey[] }) {
   const [state, setState] = useState<PortalNotifierState | null>(null);
   const [loadError, setLoadError] = useState('');
   const [open, setOpen] = useState(false);
@@ -626,7 +681,7 @@ function FeishuPanel({ apiKeys, found }: { apiKeys: string[]; found: PortalKey[]
   useEffect(() => {
     let active = true;
     setLoadError('');
-    api<PortalNotifierState>('/portal/notifier', 'POST', { apiKeys })
+    api<PortalNotifierState>('/portal/notifier', 'POST', { keyHashes })
       .then((next) => {
         if (!active) return;
         setState(next);
@@ -716,7 +771,9 @@ function FeishuPanel({ apiKeys, found }: { apiKeys: string[]; found: PortalKey[]
               dailyTime: String(f.get('dailyTime') || '09:00'),
             };
             void run('save', async () => {
-              setState(await api<PortalNotifierState>('/portal/notifier', 'PUT', { apiKeys, config: body }));
+              setState(
+                await api<PortalNotifierState>('/portal/notifier', 'PUT', { keyHashes, config: body }),
+              );
               setOpen(false);
             });
           }}
@@ -796,7 +853,7 @@ function FeishuPanel({ apiKeys, found }: { apiKeys: string[]; found: PortalKey[]
                 onClick={() =>
                   void run('chats', async () => {
                     const list = await api<FeishuChat[]>('/portal/notifier/chats', 'POST', {
-                      apiKeys,
+                      keyHashes,
                       ...fields(),
                     });
                     setChats(list);
@@ -856,7 +913,7 @@ function FeishuPanel({ apiKeys, found }: { apiKeys: string[]; found: PortalKey[]
             disabled={!!busy}
             onClick={() =>
               void run('test', async () => {
-                await api('/portal/notifier/test', 'POST', { apiKeys });
+                await api('/portal/notifier/test', 'POST', { keyHashes });
                 setMessage('测试消息已发送，请到飞书群查看');
               })
             }
@@ -870,7 +927,7 @@ function FeishuPanel({ apiKeys, found }: { apiKeys: string[]; found: PortalKey[]
             onClick={() =>
               void run('delete', async () => {
                 if (!window.confirm('删除这些 Key 的飞书通知设置？')) return;
-                setState(await api<PortalNotifierState>('/portal/notifier', 'DELETE', { apiKeys }));
+                setState(await api<PortalNotifierState>('/portal/notifier', 'DELETE', { keyHashes }));
                 setChatId('');
                 setChatName('');
               })
@@ -894,6 +951,8 @@ function Portal() {
     api<{ demo: boolean }>('/portal/meta')
       .then((meta) => setDemo(meta.demo === true))
       .catch(() => {});
+    // An older version saved the full keys: replace them with fingerprints right away.
+    if (legacyStorage) save(entries, true);
   }, []);
   const update = (next: KeyEntryState[], keep: boolean) => {
     setEntries(next);
@@ -907,7 +966,7 @@ function Portal() {
       demo={demo}
       onAdd={(keys, keep) =>
         update(
-          keys.map((key) => ({ key, hidden: false })),
+          keys.map((key) => entryFor(key)),
           keep,
         )
       }

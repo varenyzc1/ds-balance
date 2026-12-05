@@ -1,0 +1,120 @@
+// Builds the unpacked extension into dist/ and a zip the admin site serves at
+// /admin/downloads/ds-balance-extension.zip (written into apps/web/dist, which deploys already ship).
+import { build } from 'esbuild';
+import { cpSync, mkdirSync, rmSync, readdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { crc32, deflateRawSync, deflateSync } from 'node:zlib';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const dist = path.join(here, 'dist');
+rmSync(dist, { recursive: true, force: true });
+mkdirSync(dist, { recursive: true });
+
+await build({
+  entryPoints: ['background', 'content', 'options'].map((name) => path.join(here, 'src', `${name}.ts`)),
+  outdir: dist,
+  bundle: true,
+  format: 'iife',
+  target: 'chrome110',
+  minify: false,
+  legalComments: 'none',
+  logLevel: 'warning',
+});
+cpSync(path.join(here, 'static'), dist, { recursive: true });
+const manifest = JSON.parse(readFileSync(path.join(dist, 'manifest.json'), 'utf8'));
+manifest.version = JSON.parse(readFileSync(path.join(here, 'package.json'), 'utf8')).version;
+writeFileSync(path.join(dist, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+
+/* Icons: a blue rounded square with a white ring, drawn here so the repo holds no binary files. */
+function png(size) {
+  const rows = [];
+  const r = size / 2;
+  for (let y = 0; y < size; y++) {
+    const row = [0];
+    for (let x = 0; x < size; x++) {
+      const dx = x + 0.5 - r;
+      const dy = y + 0.5 - r;
+      const corner = size * 0.22;
+      const cx = Math.max(Math.abs(dx) - (r - corner), 0);
+      const cy = Math.max(Math.abs(dy) - (r - corner), 0);
+      const inside = Math.hypot(cx, cy) <= corner;
+      const d = Math.hypot(dx, dy);
+      const ring = d <= r * 0.56 && d >= r * 0.32;
+      row.push(...(!inside ? [0, 0, 0, 0] : ring ? [255, 255, 255, 255] : [77, 107, 254, 255]));
+    }
+    rows.push(Buffer.from(row));
+  }
+  const chunk = (type, data) => {
+    const body = Buffer.concat([Buffer.from(type), data]);
+    const length = Buffer.alloc(4);
+    length.writeUInt32BE(data.length);
+    const crc = Buffer.alloc(4);
+    crc.writeUInt32BE(crc32(body));
+    return Buffer.concat([length, body, crc]);
+  };
+  const header = Buffer.alloc(13);
+  header.writeUInt32BE(size, 0);
+  header.writeUInt32BE(size, 4);
+  header.set([8, 6, 0, 0, 0], 8); // 8-bit RGBA
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(Buffer.concat(rows))),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+for (const size of [16, 48, 128]) writeFileSync(path.join(dist, `icon-${size}.png`), png(size));
+
+/* A plain deflate zip of dist/ (no extra dependency). */
+function zip(files) {
+  const locals = [];
+  const centrals = [];
+  let offset = 0;
+  for (const [name, data] of files) {
+    const nameBytes = Buffer.from(name, 'utf8');
+    const compressed = deflateRawSync(data);
+    const crc = crc32(data);
+    const local = Buffer.alloc(30);
+    local.writeUInt32LE(0x04034b50, 0);
+    local.writeUInt16LE(20, 4);
+    local.writeUInt16LE(0x0800, 6); // UTF-8 names
+    local.writeUInt16LE(8, 8);
+    local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(compressed.length, 18);
+    local.writeUInt32LE(data.length, 22);
+    local.writeUInt16LE(nameBytes.length, 26);
+    const central = Buffer.alloc(46);
+    central.writeUInt32LE(0x02014b50, 0);
+    central.writeUInt16LE(20, 4);
+    central.writeUInt16LE(20, 6);
+    central.writeUInt16LE(0x0800, 8);
+    central.writeUInt16LE(8, 10);
+    central.writeUInt32LE(crc, 16);
+    central.writeUInt32LE(compressed.length, 20);
+    central.writeUInt32LE(data.length, 24);
+    central.writeUInt16LE(nameBytes.length, 28);
+    central.writeUInt32LE(offset, 42);
+    locals.push(local, nameBytes, compressed);
+    centrals.push(central, nameBytes);
+    offset += local.length + nameBytes.length + compressed.length;
+  }
+  const centralSize = centrals.reduce((n, b) => n + b.length, 0);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0);
+  end.writeUInt16LE(files.length, 8);
+  end.writeUInt16LE(files.length, 10);
+  end.writeUInt32LE(centralSize, 12);
+  end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, ...centrals, end]);
+}
+const files = readdirSync(dist)
+  .sort()
+  .map((name) => [`ds-balance-extension/${name}`, readFileSync(path.join(dist, name))]);
+const archive = zip(files);
+const webDist = path.join(here, '../web/dist');
+if (existsSync(webDist)) {
+  mkdirSync(path.join(webDist, 'downloads'), { recursive: true });
+  writeFileSync(path.join(webDist, 'downloads', 'ds-balance-extension.zip'), archive);
+}
+console.log(`extension: ${files.length} files, zip ${(archive.length / 1024).toFixed(1)} KiB`);

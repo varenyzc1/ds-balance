@@ -8,6 +8,11 @@ import { Empty, ErrorBox, Loading, Modal, useApp } from '../ui';
 import { Combobox, Select } from '../select';
 import { ForecastLine, Progress } from '../widgets';
 import { useResource, PageHeader, Retry, Status, useMutation } from './common';
+import { keyFingerprint, officialKeyMask } from '@ds-balance/shared';
+const fullKeyFields = (raw: string) => {
+  const key = raw.trim();
+  return key ? { apiKeyHash: keyFingerprint(key), apiKeyMask: officialKeyMask(key) } : {};
+};
 function PortalStatus({ status }: { status: ApiKey['portalStatus'] }) {
   if (status === 'linked') return <Status ok text="可查询" />;
   if (status === 'auto')
@@ -242,7 +247,8 @@ function KeyEditor({
       accountId,
       name: String(f.get('name')),
       officialKeyName: String(f.get('officialKeyName')),
-      apiKey: String(f.get('apiKey') || '') || undefined,
+      // The full key stays in this browser: only its fingerprint and official mask are sent.
+      ...fullKeyFields(String(f.get('apiKey') || '')),
       ownerId: String(f.get('ownerId') || '') || null,
       budget: Number(f.get('budget')),
       alertThreshold: Number(f.get('alertThreshold')),

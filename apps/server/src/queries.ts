@@ -125,7 +125,7 @@ export function publicKey(row: KeyRow, forecast: KeyForecast | null): ApiKey {
   };
 }
 /** Redacted form from the official key list (first 6 + last 4), which the portal can bind against. */
-const OFFICIAL_MASK = /^.{6}\*{4}.{4}$/;
+export const OFFICIAL_MASK = /^.{6}\*{4}.{4}$/;
 export function keyRows(): KeyRow[] {
   return db.prepare(keySelect + ' ORDER BY k.created_at DESC').all() as unknown as KeyRow[];
 }
