@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Bell, CircleAlert, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
+import { Bell, CircleAlert, Eye, EyeOff, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
 import type {
   FeishuChat,
   PortalKey,
@@ -22,20 +22,33 @@ import './styles.css';
 
 const STORAGE = 'ds-balance.portal.keys';
 const MAX_KEYS = 20;
+type KeyEntryState = { key: string; hidden: boolean };
+type Lookup = {
+  apiKeys: string[];
+  data: PortalLookupResponse | null;
+  loading: boolean;
+  error: string;
+};
 
-function loadSaved(): string[] {
+function loadSaved(): KeyEntryState[] {
   try {
     const value = JSON.parse(localStorage.getItem(STORAGE) || '[]');
-    return Array.isArray(value)
-      ? value.filter((k): k is string => typeof k === 'string').slice(0, MAX_KEYS)
-      : [];
+    if (!Array.isArray(value)) return [];
+    return value
+      .flatMap<KeyEntryState>((entry: unknown) => {
+        if (typeof entry === 'string') return [{ key: entry, hidden: false }];
+        if (!entry || typeof entry !== 'object' || !('key' in entry) || typeof entry.key !== 'string')
+          return [];
+        return [{ key: entry.key, hidden: 'hidden' in entry && entry.hidden === true }];
+      })
+      .slice(0, MAX_KEYS);
   } catch {
     return [];
   }
 }
-function save(keys: string[], remember: boolean) {
+function save(entries: KeyEntryState[], remember: boolean) {
   try {
-    if (remember && keys.length) localStorage.setItem(STORAGE, JSON.stringify(keys));
+    if (remember && entries.length) localStorage.setItem(STORAGE, JSON.stringify(entries));
     else localStorage.removeItem(STORAGE);
   } catch {
     /* storage blocked: keys stay in memory for this tab only */
@@ -71,7 +84,7 @@ function KeyEntry({
     const keys = parseKeys(text).filter((k, i, all) => all.indexOf(k) === i && !existing.includes(k));
     if (!keys.length) return setError('请填写至少一个新的 API Key');
     if (keys.some((k) => k.length < 10)) return setError('API Key 格式不正确，请粘贴完整的 sk- 开头的 Key');
-    if (existing.length + keys.length > MAX_KEYS) return setError(`最多同时查询 ${MAX_KEYS} 个 Key`);
+    if (existing.length + keys.length > MAX_KEYS) return setError(`最多添加 ${MAX_KEYS} 个 Key`);
     setError('');
     e.currentTarget.reset();
     onAdd(keys, remember);
@@ -143,46 +156,65 @@ function Welcome({ demo, onAdd }: { demo: boolean; onAdd: (keys: string[], remem
 }
 
 function Report({
-  keys,
+  entries,
   remember,
   demo,
   onChange,
 }: {
-  keys: string[];
+  entries: KeyEntryState[];
   remember: boolean;
   demo: boolean;
-  onChange: (keys: string[], remember: boolean) => void;
+  onChange: (entries: KeyEntryState[], remember: boolean) => void;
 }) {
   const [range, setRange] = useState<DateRange>(() => presetRange('thisMonth'));
   const [group, setGroup] = useState<CostGroup>('apiKey');
   const [keyId, setKeyId] = useState('');
   const [currency, setCurrency] = useState<'' | 'CNY' | 'USD'>('');
-  const [data, setData] = useState<PortalLookupResponse | null>(null);
-  const [error, setError] = useState('');
-  const [loading, setLoading] = useState(true);
+  const [lookup, setLookup] = useState<Lookup | null>(null);
   const [tick, setTick] = useState(0);
   const [adding, setAdding] = useState(false);
+  const visibleKeys = entries.filter(({ hidden }) => !hidden).map(({ key }) => key);
+  const visibleSignature = JSON.stringify(visibleKeys);
+  // Keep the array identity stable unless the queried keys actually change, so removing or
+  // re-saving hidden keys does not trigger another lookup.
+  const apiKeys = useMemo(() => visibleKeys, [visibleSignature]);
+  const current = lookup?.apiKeys === apiKeys ? lookup : null;
+  const data = current?.data ?? null;
+  const error = current?.error ?? '';
+  const loading = apiKeys.length > 0 && (current?.loading ?? true);
   useEffect(() => {
-    let active = true;
-    setLoading(true);
-    setError('');
-    const body: PortalLookupRequest = { apiKeys: keys, from: range.from, to: range.to };
+    if (!apiKeys.length) return;
+    const controller = new AbortController();
+    setLookup((previous) => ({
+      apiKeys,
+      data: previous?.apiKeys === apiKeys ? previous.data : null,
+      loading: true,
+      error: '',
+    }));
+    const body: PortalLookupRequest = { apiKeys, from: range.from, to: range.to };
     if (keyId) body.keyId = keyId;
     if (currency) body.currency = currency;
-    api<PortalLookupResponse>('/portal/lookup', 'POST', body)
-      .then((result) => active && setData(result))
-      .catch((e) => active && setError((e as Error).message))
-      .finally(() => active && setLoading(false));
-    return () => {
-      active = false;
-    };
-  }, [keys, range, keyId, currency, tick]);
+    api<PortalLookupResponse>('/portal/lookup', 'POST', body, controller.signal)
+      .then((result) => {
+        if (!controller.signal.aborted) setLookup({ apiKeys, data: result, loading: false, error: '' });
+      })
+      .catch((e: Error) => {
+        if (controller.signal.aborted) return;
+        setLookup((previous) => ({
+          apiKeys,
+          data: previous?.apiKeys === apiKeys ? previous.data : null,
+          loading: false,
+          error: e.message,
+        }));
+      });
+    return () => controller.abort();
+  }, [apiKeys, range, keyId, currency, tick]);
   const firstUsageDate = data?.firstUsageDate ?? null;
   useEffect(() => {
-    if (range.preset !== 'all') return;
+    if (range.preset !== 'all' || !data) return;
     const next = presetRange('all', undefined, firstUsageDate);
     if (next.from !== range.from || next.to !== range.to) setRange(next);
-  }, [firstUsageDate, range]);
+  }, [data, firstUsageDate, range]);
   const currencies = useMemo(() => [...new Set(data?.keys.map((k) => k.currency) ?? [])].sort(), [data]);
   const activeCurrency =
     data?.usage?.currency && data.usage.currency !== 'MIXED' ? data.usage.currency : currencies[0] || 'CNY';
@@ -196,10 +228,21 @@ function Report({
     .sort()[0];
   const usage = data?.usage ?? null;
   const found = data?.keys.length ?? 0;
-  const remove = (index: number) => {
-    const next = keys.filter((_, i) => i !== index);
+  const resultByKey = new Map(apiKeys.map((key, index) => [key, data?.results[index]]));
+  const remove = (key: string) => {
     setKeyId('');
-    onChange(next, remember);
+    onChange(
+      entries.filter((entry) => entry.key !== key),
+      remember,
+    );
+  };
+  const toggle = ({ key, hidden }: KeyEntryState) => {
+    const lookedUp = lookup?.data?.results[lookup.apiKeys.indexOf(key)];
+    if (!hidden && keyId && (!lookup?.data || lookedUp?.keyId === keyId)) setKeyId('');
+    onChange(
+      entries.map((entry) => (entry.key === key ? { key, hidden: !hidden } : entry)),
+      remember,
+    );
   };
   return (
     <div className="portal-shell">
@@ -215,8 +258,9 @@ function Report({
           <ThemePicker />
           <button
             className="icon-button"
-            title="刷新"
+            title={apiKeys.length ? '刷新' : '当前没有参与查询的 Key'}
             aria-label="刷新"
+            disabled={!apiKeys.length}
             onClick={() => setTick((n) => n + 1)}
           >
             <RefreshCw size={17} className={loading ? 'spin' : ''} />
@@ -245,28 +289,45 @@ function Report({
               <KeyRound size={16} /> 我的 API Key
             </h2>
             <span className="muted small">
-              {keys.length} 个{remember ? ' · 已保存在本浏览器' : ' · 未保存，关闭页面后需重新填写'}
+              {entries.length} 个{apiKeys.length < entries.length && ` · ${apiKeys.length} 个参与查询`}
+              {remember ? ' · 已保存在本浏览器' : ' · 未保存，关闭页面后需重新填写'}
             </span>
           </div>
           <ul className="portal-key-list">
-            {keys.map((key, index) => {
-              const status = data?.results[index]?.status;
-              const row = data?.keys.find((k) => k.id === data.results[index]?.keyId);
+            {entries.map((entry) => {
+              const { key, hidden } = entry;
+              const result = resultByKey.get(key);
+              const row = data?.keys.find((k) => k.id === result?.keyId);
+              const masked = mask(key);
               return (
-                <li key={key}>
-                  <code>{row?.maskedKey || mask(key)}</code>
-                  <span className="portal-key-name">{row?.name ?? ''}</span>
-                  {status && (
-                    <span className={`status ${status === 'ok' ? 'ok' : 'bad'}`}>
+                <li key={key} className={hidden ? 'key-hidden' : undefined}>
+                  <button
+                    type="button"
+                    className="icon-button portal-key-visibility"
+                    aria-label={`查询 ${masked}`}
+                    aria-pressed={!hidden}
+                    title={hidden ? '显示并恢复查询' : '隐藏并停止查询'}
+                    onClick={() => toggle(entry)}
+                  >
+                    {hidden ? <EyeOff size={16} aria-hidden="true" /> : <Eye size={16} aria-hidden="true" />}
+                  </button>
+                  <div className="portal-key-info">
+                    <code>{row?.maskedKey || masked}</code>
+                    {row?.name && <span className="portal-key-name">{row.name}</span>}
+                  </div>
+                  {hidden ? (
+                    <span className="status portal-hidden-status">已隐藏</span>
+                  ) : result ? (
+                    <span className={`status ${result.status === 'ok' ? 'ok' : 'bad'}`}>
                       <i />
-                      {statusText[status]}
+                      {statusText[result.status]}
                     </span>
-                  )}
+                  ) : null}
                   <button
                     className="icon-button"
-                    aria-label={`移除 ${mask(key)}`}
+                    aria-label={`移除 ${masked}`}
                     title="移除"
-                    onClick={() => remove(index)}
+                    onClick={() => remove(key)}
                   >
                     <Trash2 size={15} />
                   </button>
@@ -285,19 +346,23 @@ function Report({
             {adding ? (
               <KeyEntry
                 first={false}
-                existing={keys}
+                existing={entries.map(({ key }) => key)}
                 onAdd={(added) => {
                   setAdding(false);
-                  onChange([...keys, ...added], remember);
+                  onChange([...entries, ...added.map((key) => ({ key, hidden: false }))], remember);
                 }}
               />
             ) : (
-              <button onClick={() => setAdding(true)} disabled={keys.length >= MAX_KEYS}>
+              <button onClick={() => setAdding(true)} disabled={entries.length >= MAX_KEYS}>
                 <Plus size={15} /> 添加 Key
               </button>
             )}
             <label className="portal-remember">
-              <input type="checkbox" checked={remember} onChange={(e) => onChange(keys, e.target.checked)} />
+              <input
+                type="checkbox"
+                checked={remember}
+                onChange={(e) => onChange(entries, e.target.checked)}
+              />
               在本浏览器记住
             </label>
             <button className="usage-clear" onClick={() => onChange([], false)}>
@@ -318,7 +383,9 @@ function Report({
             <button onClick={() => setTick((n) => n + 1)}>重试</button>
           </div>
         )}
-        {loading && !data ? (
+        {!apiKeys.length ? (
+          <Empty title="所有 Key 已隐藏" text="点击任意 Key 前的眼睛图标，即可恢复查询。" />
+        ) : loading && !data ? (
           <Loading />
         ) : data && !found ? (
           <Empty
@@ -481,7 +548,7 @@ function Report({
                   </div>
                 ))}
               </section>
-              <FeishuPanel apiKeys={keys} found={data.keys} />
+              <FeishuPanel apiKeys={apiKeys} found={data.keys} />
             </>
           )
         )}
@@ -522,7 +589,6 @@ function FeishuPanel({ apiKeys, found }: { apiKeys: string[]; found: PortalKey[]
       active = false;
     };
     // Reload when the set of found keys changes, not on every lookup.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [foundIds]);
   const config = state?.config;
   const fields = () => {
@@ -772,23 +838,31 @@ function FeishuPanel({ apiKeys, found }: { apiKeys: string[]; found: PortalKey[]
 }
 
 function Portal() {
-  const [keys, setKeys] = useState<string[]>(loadSaved);
-  const [remember, setRemember] = useState(() => loadSaved().length > 0 || keys.length === 0);
+  const [entries, setEntries] = useState(loadSaved);
+  const [remember, setRemember] = useState(true);
   const [demo, setDemo] = useState(false);
   useEffect(() => {
     api<{ demo: boolean }>('/portal/meta')
       .then((meta) => setDemo(meta.demo === true))
       .catch(() => {});
   }, []);
-  const update = (next: string[], keep: boolean) => {
-    setKeys(next);
+  const update = (next: KeyEntryState[], keep: boolean) => {
+    setEntries(next);
     setRemember(keep || !next.length);
     save(next, keep);
   };
-  return keys.length ? (
-    <Report keys={keys} remember={remember} demo={demo} onChange={update} />
+  return entries.length ? (
+    <Report entries={entries} remember={remember} demo={demo} onChange={update} />
   ) : (
-    <Welcome demo={demo} onAdd={update} />
+    <Welcome
+      demo={demo}
+      onAdd={(keys, keep) =>
+        update(
+          keys.map((key) => ({ key, hidden: false })),
+          keep,
+        )
+      }
+    />
   );
 }
 

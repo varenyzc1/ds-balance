@@ -67,7 +67,10 @@ test('appearance follows the system and shares explicit choices between portal a
   context,
 }) => {
   async function chooseTheme(tab: Page, option: string) {
-    await tab.getByRole('combobox', { name: '外观主题' }).selectOption({ label: option });
+    const picker = tab.getByRole('combobox', { name: '外观主题' });
+    await picker.click();
+    await tab.getByRole('listbox').getByRole('option', { name: option, exact: true }).click();
+    await expect(picker).toHaveText(option);
   }
 
   await page.emulateMedia({ colorScheme: 'dark' });
@@ -75,7 +78,7 @@ test('appearance follows the system and shares explicit choices between portal a
   const root = page.locator('html');
   await expect(root).toHaveAttribute('data-theme', 'dark');
   await expect(page.locator('body')).toHaveCSS('background-color', 'rgb(21, 21, 23)');
-  await expect(page.getByRole('combobox', { name: '外观主题' })).toHaveValue('system');
+  await expect(page.getByRole('combobox', { name: '外观主题' })).toHaveText('跟随系统');
 
   await chooseTheme(page, '亮色');
   await expect(root).toHaveAttribute('data-theme', 'light');
@@ -109,8 +112,89 @@ test('appearance follows the system and shares explicit choices between portal a
     'rgb(59, 60, 64)',
   );
   await noOverflow(page);
-  await chooseTheme(page, '亮色');
+  const picker = page.getByRole('combobox', { name: '外观主题' });
+  await picker.press('ArrowDown');
+  await expect(page.getByRole('listbox')).toBeVisible();
+  await picker.press('Escape');
+  await expect(page.getByRole('listbox')).toHaveCount(0);
+  await expect(picker).toBeFocused();
+  await picker.press('ArrowDown');
+  await picker.press('End');
+  await picker.press('Enter');
+  await expect(picker).toHaveText('亮色');
   await expect(root).toHaveAttribute('data-theme', 'light');
+});
+
+test('hiding a portal key excludes it from usage and notifier requests and survives reload', async ({
+  page,
+}) => {
+  const keys = ['sk-demo-key-0-for-preview-only', 'sk-demo-key-1-for-preview-only'];
+  await page.setViewportSize({ width: 320, height: 760 });
+  await page.goto('/');
+  await page.evaluate((legacyKeys) => {
+    localStorage.setItem('ds-balance.portal.keys', JSON.stringify(legacyKeys));
+  }, keys);
+
+  const submitted: { path: string; keys: string[] }[] = [];
+  page.on('request', (request) => {
+    const path = new URL(request.url()).pathname;
+    if (request.method() === 'POST' && (path.endsWith('/lookup') || path.endsWith('/notifier'))) {
+      submitted.push({ path, keys: request.postDataJSON().apiKeys });
+    }
+  });
+  const rows = page.locator('.portal-key-list li');
+  const first = rows.nth(0);
+  const second = rows.nth(1);
+  const firstEye = first.getByRole('button', { name: /^查询 / });
+  const secondEye = second.getByRole('button', { name: /^查询 / });
+  const budgets = page.locator('.portal-budgets');
+  const notifier = page.getByRole('button', { name: '设置飞书通知' });
+  await page.reload();
+  await expect(first.getByText('日常编程', { exact: true })).toBeVisible();
+  await expect(second.getByText('产品实验', { exact: true })).toBeVisible();
+  await expect(notifier).toBeEnabled();
+
+  await page.getByRole('button', { name: '筛选 Key' }).click();
+  const filtered = page.waitForResponse(
+    (response) => response.url().endsWith('/api/portal/lookup') && !!response.request().postDataJSON().keyId,
+  );
+  await page.getByRole('option', { name: '日常编程', exact: true }).click();
+  await filtered;
+  await expect(budgets.locator('.key-overview')).toHaveCount(1);
+  const beforeHide = submitted.length;
+  await firstEye.click();
+  await expect(firstEye).toHaveAttribute('aria-pressed', 'false');
+  await expect(first.getByText('已隐藏')).toBeVisible();
+  await expect(first.getByText('日常编程')).toHaveCount(0);
+  await expect(second.getByText('产品实验', { exact: true })).toBeVisible();
+  await expect(budgets.getByText('产品实验', { exact: true })).toBeVisible();
+  await expect(budgets.getByText('日常编程')).toHaveCount(0);
+  await expect(notifier).toBeEnabled();
+  expect(submitted.slice(beforeHide)).toEqual([
+    { path: '/api/portal/lookup', keys: [keys[1]] },
+    { path: '/api/portal/notifier', keys: [keys[1]] },
+  ]);
+  await noOverflow(page);
+
+  const beforeHideAll = submitted.length;
+  await secondEye.click();
+  await expect(page.getByRole('heading', { name: '所有 Key 已隐藏' })).toBeVisible();
+  await expect(page.getByRole('button', { name: '刷新', exact: true })).toBeDisabled();
+  await expect(budgets).toHaveCount(0);
+  await page.reload();
+  await expect(rows.getByText('已隐藏')).toHaveCount(2);
+  await expect(page.getByRole('heading', { name: '所有 Key 已隐藏' })).toBeVisible();
+  expect(submitted).toHaveLength(beforeHideAll);
+
+  await firstEye.click();
+  await expect(firstEye).toHaveAttribute('aria-pressed', 'true');
+  await expect(second.getByText('已隐藏')).toBeVisible();
+  await expect(budgets.getByText('日常编程', { exact: true })).toBeVisible();
+  await expect(notifier).toBeEnabled();
+  expect(submitted.slice(beforeHideAll)).toEqual([
+    { path: '/api/portal/lookup', keys: [keys[0]] },
+    { path: '/api/portal/notifier', keys: [keys[0]] },
+  ]);
 });
 
 for (const [label, width, height] of [

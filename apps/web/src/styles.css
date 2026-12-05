@@ -1352,28 +1352,20 @@ tbody tr:hover {
   flex-wrap: wrap;
 }
 .theme-picker {
-  position: relative;
-  width: 122px;
+  width: 132px;
   flex-shrink: 0;
 }
-.theme-picker select {
-  appearance: none;
+.theme-picker .ds-select-trigger {
   min-height: 34px;
-  padding: 5px 28px 5px 30px;
+  padding: 5px 8px;
+  gap: 5px;
+}
+.theme-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   font-size: 12px;
-}
-.theme-picker svg {
-  position: absolute;
-  top: 50%;
-  transform: translateY(-50%);
-  color: var(--muted);
-  pointer-events: none;
-}
-.theme-icon {
-  left: 9px;
-}
-.theme-chevron {
-  right: 8px;
+  white-space: nowrap;
 }
 .auth-appearance {
   display: flex;
@@ -2566,7 +2558,7 @@ tbody tr:hover {
   color: var(--muted);
   transition: transform 0.15s;
 }
-.ds-select.open .ds-select-trigger svg,
+.ds-select.open .ds-select-trigger > svg,
 .ds-combobox.open .ds-combobox-toggle svg {
   transform: rotate(180deg);
 }
@@ -2753,6 +2745,11 @@ label.portal-remember {
   white-space: nowrap;
   flex-shrink: 0;
 }
+.portal-keys .panel-heading > .muted {
+  white-space: normal;
+  text-align: right;
+  line-height: 1.6;
+}
 .portal-key-list {
   list-style: none;
   margin: 0;
@@ -2761,16 +2758,40 @@ label.portal-remember {
 .portal-key-list li {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 8px;
   padding: 12px 25px;
   border-bottom: 1px solid var(--divider);
   font-size: 12px;
   min-width: 0;
 }
+.portal-key-info {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 8px;
+  min-width: 0;
+}
 .portal-key-list code {
+  min-width: 0;
   font-size: 12px;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
+}
+.portal-key-list .icon-button,
+.portal-key-list .status {
+  flex-shrink: 0;
+}
+.portal-key-visibility {
+  width: 32px;
+  min-height: 32px;
+  padding: 0;
+}
+.portal-key-list .key-hidden code {
+  color: var(--muted);
+}
+.portal-hidden-status {
+  color: var(--muted);
+  background: var(--panel-soft);
 }
 .portal-key-name {
   flex: 1;
@@ -2818,6 +2839,10 @@ label.portal-remember {
 }
 
 @media (max-width: 380px) {
+  .portal-key-info {
+    display: grid;
+    gap: 3px;
+  }
   .topbar.portal-topbar {
     height: auto;
     min-height: 64px;

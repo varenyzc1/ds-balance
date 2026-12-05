@@ -18,25 +18,27 @@ export interface SelectOption {
 }
 
 function usePopoverPosition(anchor: React.RefObject<HTMLElement | null>, open: boolean) {
-  const [style, setStyle] = useState<React.CSSProperties>({});
+  const [style, setStyle] = useState<React.CSSProperties>();
   const update = useCallback(() => {
     const el = anchor.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const below = window.innerHeight - rect.bottom - 12;
     const above = rect.top - 12;
-    const maxHeight = Math.min(300, Math.max(below, above));
     const placeAbove = below < 180 && above > below;
     setStyle({
       position: 'fixed',
       left: Math.max(8, Math.min(rect.left, window.innerWidth - rect.width - 8)),
       width: rect.width,
-      maxHeight,
+      maxHeight: Math.max(0, Math.min(300, placeAbove ? above : below)),
       ...(placeAbove ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
     });
   }, [anchor]);
   useLayoutEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setStyle(undefined);
+      return;
+    }
     update();
     window.addEventListener('resize', update);
     window.addEventListener('scroll', update, true);
@@ -85,9 +87,15 @@ function OptionList({
   onHover: (index: number) => void;
 }) {
   useEffect(() => {
-    listRef.current
-      ?.querySelector<HTMLElement>(`[data-index="${active}"]`)
-      ?.scrollIntoView({ block: 'nearest' });
+    const list = listRef.current;
+    const option = list?.querySelector<HTMLElement>(`[data-index="${active}"]`);
+    if (!list || !option) return;
+    const top = list.getBoundingClientRect().top + list.clientTop;
+    const bottom = top + list.clientHeight;
+    const rect = option.getBoundingClientRect();
+    // Keep keyboard navigation inside the popup instead of scrolling its anchor out of view.
+    if (rect.top < top) list.scrollTop += rect.top - top;
+    else if (rect.bottom > bottom) list.scrollTop += rect.bottom - bottom;
   }, [active, listRef]);
   return createPortal(
     <ul className="ds-select-list" role="listbox" id={id} style={style} ref={listRef}>
@@ -178,7 +186,7 @@ export function Select({
     setInvalid(false);
     onChange?.(option.value);
     setOpen(false);
-    trigger.current?.focus();
+    trigger.current?.focus({ preventScroll: true });
   }
   function onKeyDown(e: ReactKeyboardEvent) {
     if (disabled) return;
@@ -258,7 +266,7 @@ export function Select({
           {placeholder}
         </span>
       )}
-      {open && (
+      {open && style && (
         <OptionList
           id={listId}
           options={options}
@@ -387,7 +395,7 @@ export function Combobox({
           <ChevronDown size={16} />
         </button>
       )}
-      {open && options.length > 0 && (
+      {open && style && options.length > 0 && (
         <OptionList
           id={listId}
           options={shown}

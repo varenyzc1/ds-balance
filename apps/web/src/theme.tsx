@@ -1,41 +1,38 @@
 import { useSyncExternalStore } from 'react';
-import { ChevronDown, Monitor, Moon, Sun } from 'lucide-react';
+import { Monitor, Moon, Sun } from 'lucide-react';
+import { Select } from './select';
 
 declare global {
   interface Window {
     dsBalanceTheme: {
-      getPreference: () => keyof typeof options;
+      getPreference: () => string;
       setPreference: (value: string) => void;
       subscribe: (listener: () => void) => () => void;
     };
   }
 }
 
-const options = {
-  system: { text: '跟随系统', icon: Monitor },
-  dark: { text: '暗黑', icon: Moon },
-  light: { text: '亮色', icon: Sun },
-};
+const options = [
+  { value: 'system', text: '跟随系统', icon: Monitor },
+  { value: 'dark', text: '暗黑', icon: Moon },
+  { value: 'light', text: '亮色', icon: Sun },
+].map(({ value, text, icon: Icon }) => ({
+  value,
+  text,
+  label: (
+    <span className="theme-choice">
+      <Icon size={15} aria-hidden="true" />
+      {text}
+    </span>
+  ),
+}));
 
 export function ThemePicker() {
   const { getPreference, setPreference, subscribe } = window.dsBalanceTheme;
   const preference = useSyncExternalStore(subscribe, getPreference);
-  const Icon = options[preference].icon;
   return (
     <div className="theme-picker">
-      <Icon size={15} className="theme-icon" aria-hidden="true" />
-      <select
-        aria-label="外观主题"
-        value={preference}
-        onChange={(event) => setPreference(event.target.value)}
-      >
-        {Object.entries(options).map(([value, { text }]) => (
-          <option key={value} value={value}>
-            {text}
-          </option>
-        ))}
-      </select>
-      <ChevronDown size={15} className="theme-chevron" aria-hidden="true" />
+      <Select ariaLabel="外观主题" value={preference} options={options} onChange={setPreference} />
     </div>
   );
 }
