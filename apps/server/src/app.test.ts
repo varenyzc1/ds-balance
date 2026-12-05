@@ -21,12 +21,11 @@ after(() => {
   rmSync(temp, { recursive: true });
 });
 const app = createApp();
-const admin = supertest.agent(app),
-  alice = supertest.agent(app),
-  bob = supertest.agent(app);
-let adminCsrf = '',
-  aliceCsrf = '',
-  bobCsrf = '';
+const admin = supertest.agent(app);
+let adminCsrf = '';
+/** The admin view of one key (members no longer have their own API). */
+const adminKey = async (id: string) =>
+  (await admin.get('/api/admin/keys')).body.find((k: { id: string }) => k.id === id);
 const secretApiKey = 'sk-real-secret-api-key-12345';
 const secretToken = 'official-user-token-test-secret';
 const today = dateInZone();
@@ -149,7 +148,7 @@ globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestIni
 test('full API workflow preserves scoped access, exact accounting, secret protection and notifications', async (t) => {
   await t.test('first-run setup and authentication protection', async () => {
     assert.equal((await admin.get('/api/setup')).body.needsSetup, true);
-    await supertest(app).get('/api/keys').expect(401);
+    await supertest(app).get('/api/dashboard').expect(401);
     const setup = await admin
       .post('/api/setup')
       .send({ username: 'admin', password: 'AdminPass2026!', displayName: '管理员' })
@@ -161,34 +160,31 @@ test('full API workflow preserves scoped access, exact accounting, secret protec
       .post('/api/setup')
       .send({ username: 'other', password: 'OtherPass2026!', displayName: '其他' })
       .expect(409);
-    await admin
-      .post('/api/admin/users')
-      .send({ username: 'alice', password: 'AlicePass2026!', displayName: 'Alice' })
-      .expect(403);
+    await admin.post('/api/admin/users').send({ displayName: 'Alice' }).expect(403);
     await admin
       .post('/api/admin/users')
       .set('X-CSRF-Token', adminCsrf)
       .set('Origin', 'https://attacker.example')
-      .send({ username: 'alice', password: 'AlicePass2026!', displayName: 'Alice' })
+      .send({ displayName: 'Alice' })
       .expect(403);
   });
   let aliceId = '',
     bobId = '',
     accountId = '',
     keyId = '';
-  await t.test('create users, encrypted account credentials and budget allocation', async () => {
-    aliceId = (
-      await admin
-        .post('/api/admin/users')
-        .set('X-CSRF-Token', adminCsrf)
-        .send({ username: 'alice', password: 'AlicePass2026!', displayName: 'Alice' })
-        .expect(201)
-    ).body.id;
+  await t.test('create key owners, encrypted account credentials and budget allocation', async () => {
+    const alice = await admin
+      .post('/api/admin/users')
+      .set('X-CSRF-Token', adminCsrf)
+      .send({ displayName: 'Alice' })
+      .expect(201);
+    aliceId = alice.body.id;
+    assert.equal(alice.body.role, 'user');
     bobId = (
       await admin
         .post('/api/admin/users')
         .set('X-CSRF-Token', adminCsrf)
-        .send({ username: 'bob', password: 'BobPass2026!', displayName: 'Bob' })
+        .send({ displayName: 'Bob' })
         .expect(201)
     ).body.id;
     const a = await admin
@@ -227,71 +223,65 @@ test('full API workflow preserves scoped access, exact accounting, secret protec
       .expect(409);
     await admin.delete(`/api/admin/accounts/${accountId}`).set('X-CSRF-Token', adminCsrf).expect(409);
   });
-  await t.test('users only access their own data, and claim ownership cannot be stolen', async () => {
-    const a = await alice
+  await t.test('only administrators can sign in; members and owners are rejected', async () => {
+    const { hashPassword } = await import('./security.js');
+    // A member account left over from the old login-based user portal.
+    db.prepare('INSERT INTO users VALUES (?,?,?,?,?,?)').run(
+      'legacy-member',
+      'legacy',
+      'Legacy',
+      hashPassword('LegacyPass2026!'),
+      'user',
+      new Date().toISOString(),
+    );
+    const legacy = await supertest(app)
       .post('/api/auth/login')
-      .send({ username: 'alice', password: 'AlicePass2026!' })
-      .expect(200);
-    aliceCsrf = a.body.csrfToken;
-    const b = await bob
+      .send({ username: 'legacy', password: 'LegacyPass2026!' })
+      .expect(403);
+    assert.match(legacy.body.error, /用户端/);
+    // An old session of that member no longer authenticates anything.
+    const { issueSession } = await import('./auth.js');
+    const fake = { cookie: () => undefined } as unknown as import('express').Response;
+    let cookie = '';
+    (fake as unknown as { cookie: (n: string, v: string) => void }).cookie = (_n, v) => (cookie = v);
+    issueSession(db.prepare("SELECT * FROM users WHERE id='legacy-member'").get() as never, fake);
+    await supertest(app).get('/api/auth/me').set('Cookie', `ds_session=${cookie}`).expect(401);
+    await supertest(app).get('/api/dashboard').set('Cookie', `ds_session=${cookie}`).expect(401);
+    db.prepare("DELETE FROM users WHERE id='legacy-member'").run();
+    // Owners have no password at all.
+    const owner = db.prepare('SELECT username FROM users WHERE id=?').get(aliceId) as { username: string };
+    await supertest(app).post('/api/auth/login').send({ username: owner.username, password: '' }).expect(400);
+    await supertest(app)
       .post('/api/auth/login')
-      .send({ username: 'bob', password: 'BobPass2026!' })
-      .expect(200);
-    bobCsrf = b.body.csrfToken;
-    await alice.get('/api/admin/accounts').expect(403);
-    assert.equal((await alice.get('/api/keys')).body.length, 1);
-    assert.equal((await bob.get('/api/keys')).body.length, 0);
-    await bob.get(`/api/usage?keyId=${keyId}`).expect(404);
-    await bob
-      .post('/api/keys/claim')
-      .set('X-CSRF-Token', bobCsrf)
-      .send({ apiKey: 'sk-alice-secret-key-54321' })
-      .expect(404);
-    const dashboard = (await alice.get('/api/dashboard')).body;
-    assert.deepEqual(dashboard.accounts, []);
-    assert.equal(dashboard.usersCount, 0);
-    assert.ok(!JSON.stringify(dashboard).includes(secretToken));
+      .send({ username: owner.username, password: 'x' })
+      .expect(401);
+    // The member endpoints are gone.
+    await admin.get('/api/keys').expect(404);
     await admin
-      .post('/api/admin/keys')
+      .post('/api/keys/claim')
       .set('X-CSRF-Token', adminCsrf)
-      .send({
-        accountId,
-        name: '可认领',
-        officialKeyName: 'claim-key',
-        apiKey: 'sk-unclaimed-official-key-12345',
-        budget: 12,
-      })
-      .expect(201);
-    await bob
-      .post('/api/keys/claim')
-      .set('X-CSRF-Token', bobCsrf)
-      .send({ apiKey: 'sk-unclaimed-official-key-12345' })
-      .expect(200);
-    await alice
-      .post('/api/keys/claim')
-      .set('X-CSRF-Token', aliceCsrf)
-      .send({ apiKey: 'sk-unclaimed-official-key-12345' })
+      .send({ apiKey: 'sk-x-1234567890' })
       .expect(404);
   });
   await t.test('official usage synchronization is idempotent, precise and atomic on failure', async () => {
     const first = await syncAccount(accountId);
     assert.equal(first.ok, true, first.message);
-    let key = (await alice.get('/api/keys')).body[0];
+    let key = await adminKey(keyId);
     assert.equal(key.used, 0.002);
     assert.equal(key.remaining, 99.998);
     const repeat = await syncAccount(accountId);
     assert.equal(repeat.ok, true);
-    key = (await alice.get('/api/keys')).body[0];
+    key = await adminKey(keyId);
     assert.equal(key.used, 0.002);
-    const usage = (await alice.get(`/api/usage?from=${today}&to=${today}`)).body;
+    const usage = (await admin.get(`/api/usage?from=${today}&to=${today}&keyId=${keyId}`)).body;
     assert.equal(usage.totals.cost, 0.002);
     assert.equal(usage.totals.requests, 2);
     assert.equal(usage.totals.inputTokens, 1000);
     broken = true;
     assert.equal((await syncAccount(accountId)).ok, false);
     broken = false;
-    assert.equal((await alice.get('/api/keys')).body[0].used, 0.002);
-    await alice.get('/api/usage?from=2026-02-30&to=2026-03-01').expect(400);
+    assert.equal((await adminKey(keyId)).used, 0.002);
+    await admin.get('/api/usage?from=2026-02-30&to=2026-03-01').expect(400);
   });
   await t.test('partial edits preserve currency, alert threshold and monitoring state', async () => {
     const usd = await admin
@@ -327,13 +317,13 @@ test('full API workflow preserves scoped access, exact accounting, secret protec
       .set('X-CSRF-Token', adminCsrf)
       .send({ accountId: usd.body.id, name: 'USD key', officialKeyName: 'usd', ownerId: aliceId, budget: 20 })
       .expect(201);
-    const mixed = (await alice.get('/api/usage')).body;
+    const mixed = (await admin.get('/api/usage')).body;
     assert.equal(mixed.currency, 'MIXED');
     assert.equal(mixed.totals.cost, 0);
     assert.equal(mixed.byCurrency.length, 2);
-    const filtered = (await alice.get('/api/usage?currency=CNY')).body;
+    const filtered = (await admin.get('/api/usage?currency=CNY')).body;
     assert.equal(filtered.currency, 'CNY');
-    assert.equal(filtered.byKey.length, 1);
+    assert.ok(filtered.byKey.every((k: { currency: string }) => k.currency === 'CNY'));
     assert.equal(filtered.totals.cost, 0.002);
   });
   await t.test('backfills longer than one year are segmented without losing history', async () => {
@@ -342,7 +332,7 @@ test('full API workflow preserves scoped access, exact accounting, secret protec
     db.prepare('UPDATE api_keys SET last_sync_at=NULL WHERE account_id=?').run(accountId);
     const result = await syncAccount(accountId);
     assert.equal(result.ok, true, result.message);
-    const key = (await alice.get('/api/keys')).body.find((k: { id: string }) => k.id === keyId);
+    const key = await adminKey(keyId);
     assert.equal(key.used, 0.802);
   });
   await t.test(
@@ -412,10 +402,17 @@ test('full API workflow preserves scoped access, exact accounting, secret protec
       .expect(200);
     const now = new Date(today + 'T13:00:00+08:00');
     await schedulerTick(now);
-    assert.equal(sent, 4);
+    // The tick syncs first: the misconfigured USD account fails and the admin group is told once,
+    // then the daily report goes out.
+    assert.equal(sent, 5);
+    assert.equal(lastCard!.header.template, 'blue');
+    const kinds = (await admin.get('/api/admin/notifications/logs')).body.map(
+      (l: { kind: string }) => l.kind,
+    );
+    assert.ok(kinds.includes('sync_error'));
     assert.equal((await admin.get('/api/admin/notifications')).body.lastDailyDate, today);
     await schedulerTick(new Date(now.getTime() + 60000));
-    assert.equal(sent, 4);
+    assert.equal(sent, 5);
   });
   await t.test('successful logins from one team IP do not exhaust the failed-login allowance', async () => {
     for (let index = 0; index < 22; index++) {
@@ -425,19 +422,33 @@ test('full API workflow preserves scoped access, exact accounting, secret protec
         .expect(200);
     }
   });
-  await t.test('password reset revokes sessions and logout clears authentication', async () => {
-    await admin
-      .patch(`/api/admin/users/${bobId}`)
-      .set('X-CSRF-Token', adminCsrf)
-      .send({ password: 'NewBobPassword2026!' })
-      .expect(200);
-    await bob.get('/api/auth/me').expect(401);
-    await alice.post('/api/auth/logout').set('X-CSRF-Token', aliceCsrf).expect(200);
-    await alice.get('/api/auth/me').expect(401);
-    const audit = await admin.get('/api/admin/audit');
-    assert.ok(audit.body.length > 5);
-    assert.ok(!JSON.stringify(audit.body).includes(secretApiKey));
-  });
+  await t.test(
+    'owners can be renamed and deleted; deleting unassigns their keys; logout ends the session',
+    async () => {
+      const renamed = await admin
+        .patch(`/api/admin/users/${aliceId}`)
+        .set('X-CSRF-Token', adminCsrf)
+        .send({ displayName: 'Alice Wang' })
+        .expect(200);
+      assert.equal(renamed.body.displayName, 'Alice Wang');
+      assert.equal((await adminKey(keyId)).ownerName, 'Alice Wang');
+      await admin.delete(`/api/admin/users/${bobId}`).set('X-CSRF-Token', adminCsrf).expect(200);
+      await admin.delete(`/api/admin/users/${bobId}`).set('X-CSRF-Token', adminCsrf).expect(404);
+      // Administrators are not owners and cannot be deleted through this endpoint.
+      const me = (await admin.get('/api/auth/me')).body.user.id;
+      await admin.delete(`/api/admin/users/${me}`).set('X-CSRF-Token', adminCsrf).expect(404);
+      const second = supertest.agent(app);
+      const login = await second
+        .post('/api/auth/login')
+        .send({ username: 'admin', password: 'AdminPass2026!' })
+        .expect(200);
+      await second.post('/api/auth/logout').set('X-CSRF-Token', login.body.csrfToken).expect(200);
+      await second.get('/api/auth/me').expect(401);
+      const audit = await admin.get('/api/admin/audit');
+      assert.ok(audit.body.length > 5);
+      assert.ok(!JSON.stringify(audit.body).includes(secretApiKey));
+    },
+  );
 });
 
 test('browser login is admin-only and reports when it cannot open a window', async () => {
@@ -881,4 +892,25 @@ test('rate limits see the client IP forwarded by a local reverse proxy', async (
     .set('X-Forwarded-For', '203.0.113.51')
     .send({ username: 'nobody', password: 'wrong' });
   assert.equal(other.status, 401);
+});
+
+test('a failing official account is reported to the admin group once per 12 hours, then its recovery', async () => {
+  const { notifySyncFailure, notifySyncRecovered } = await import('./notifications.js');
+  const account = { id: 'acct-sync-alert', name: '测试账号' };
+  const before = sent;
+  await notifySyncFailure(account, 'DeepSeek 凭据无效或过期；平台接口需要 userToken');
+  assert.equal(sent, before + 1);
+  assert.equal(lastCard!.header.template, 'red');
+  assert.match(JSON.stringify(lastCard), /Token 可能已过期/);
+  await notifySyncFailure(account, 'DeepSeek 凭据无效或过期；平台接口需要 userToken');
+  assert.equal(sent, before + 1, 'repeated failures within 12 hours are not re-sent');
+  await notifySyncRecovered(account);
+  assert.equal(sent, before + 2);
+  assert.equal(lastCard!.header.template, 'green');
+  await notifySyncRecovered(account);
+  assert.equal(sent, before + 2, 'recovery is only announced after a reported failure');
+  // After recovery, a new failure is reported again right away.
+  await notifySyncFailure(account, 'DeepSeek 接口 HTTP 500');
+  assert.equal(sent, before + 3);
+  await notifySyncRecovered(account);
 });

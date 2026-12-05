@@ -38,6 +38,11 @@ export interface ApiKey {
   enabled: boolean;
   alertThreshold: number;
   lastSyncAt: string | null;
+  /**
+   * User portal lookup: linked = full-key fingerprint stored; auto = bound on the holder's first lookup
+   * (official mask is usable); manual = an admin must enter the full key.
+   */
+  portalStatus: 'linked' | 'auto' | 'manual';
   createdAt: string;
 }
 export interface UsagePoint {

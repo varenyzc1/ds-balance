@@ -1,4 +1,4 @@
-import { db, type AccountRow, type KeyRow, type UserRow } from './db.js';
+import { db, type AccountRow, type KeyRow } from './db.js';
 import { amount, AppError } from './security.js';
 import type {
   Account,
@@ -72,12 +72,13 @@ export function publicKey(row: KeyRow): ApiKey {
     alertThreshold: amount(row.alert_threshold),
     lastSyncAt: row.last_sync_at,
     createdAt: row.created_at,
+    portalStatus: row.key_hash ? 'linked' : OFFICIAL_MASK.test(row.masked_key) ? 'auto' : 'manual',
   };
 }
-export function keyRows(user?: UserRow): KeyRow[] {
-  return (user && user.role !== 'admin'
-    ? db.prepare(keySelect + ' WHERE k.owner_id=? ORDER BY k.created_at DESC').all(user.id)
-    : db.prepare(keySelect + ' ORDER BY k.created_at DESC').all()) as unknown as KeyRow[];
+/** Redacted form from the official key list (first 6 + last 4), which the portal can bind against. */
+const OFFICIAL_MASK = /^.{6}\*{4}.{4}$/;
+export function keyRows(): KeyRow[] {
+  return db.prepare(keySelect + ' ORDER BY k.created_at DESC').all() as unknown as KeyRow[];
 }
 export function getKey(id: string): KeyRow {
   const key = db.prepare(keySelect + ' WHERE k.id=?').get(id) as unknown as KeyRow | undefined;
@@ -90,16 +91,7 @@ export function getAccount(id: string): AccountRow {
   if (!account) throw new AppError(404, 'DeepSeek 账号不存在');
   return account;
 }
-export function usageFor(
-  user: UserRow,
-  from: string,
-  to: string,
-  keyId?: string,
-  currency?: string,
-): UsageResponse {
-  return usageForKeys(keyRows(user), from, to, keyId, currency);
-}
-/** Enabled keys whose full-key fingerprint is in the list; keys registered without a full key never match. */
+/** Keys whose full-key fingerprint is in the list; keys registered without a full key never match. */
 export function keyRowsByHash(hashes: string[]): KeyRow[] {
   if (!hashes.length) return [];
   return db

@@ -18,7 +18,8 @@ import {
   verifyPassword,
 } from './security.js';
 import {
-  createUser,
+  createAdmin,
+  createOwner,
   issueSession,
   loadSession,
   protectMutation,
@@ -32,7 +33,7 @@ import {
   keyRows,
   publicAccount,
   publicKey,
-  usageFor,
+  usageForKeys,
   dateInZone,
   addDays,
   validDate,
@@ -132,7 +133,7 @@ export function createApp() {
     const user = transaction(() => {
       if (db.prepare("SELECT id FROM users WHERE role='admin'").get())
         throw new AppError(409, '管理员已初始化，请登录');
-      return createUser(input.username, input.password, input.displayName, 'admin');
+      return createAdmin(input.username, input.password, input.displayName);
     });
     audit(user.username, 'setup', '初始化管理员');
     res.status(201).json(issueSession(user, res));
@@ -146,9 +147,15 @@ export function createApp() {
     // Perform scrypt even when the username does not exist.
     const valid = verifyPassword(
       input.password,
+      // Owners have no password hash; compare against a dummy so timing does not reveal them.
       user?.password_hash || '00000000000000000000000000000000:' + '0'.repeat(128),
     );
     if (!user || !valid) throw new AppError(401, '用户名或密码错误');
+    if (user.role !== 'admin')
+      throw new AppError(
+        403,
+        '管理端仅限管理员登录。查询 Key 用量请使用用户端，填写 API Key 即可，无需账号。',
+      );
     audit(user.username, 'login', '登录成功');
     res.json(issueSession(user, res));
   });
@@ -167,21 +174,8 @@ export function createApp() {
     });
     res.json({ ok: true });
   });
-  api.get('/keys', (req, res) => res.json(keyRows(req.currentUser!).map(publicKey)));
-  api.post('/keys/claim', loginLimiter, (req, res) => {
-    const input = z.object({ apiKey }).parse(req.body);
-    const row = db
-      .prepare('SELECT id,owner_id,enabled FROM api_keys WHERE key_hash=?')
-      .get(fingerprint(input.apiKey)) as { id: string; owner_id: string | null; enabled: number } | undefined;
-    if (!row || !row.enabled || (row.owner_id && row.owner_id !== req.currentUser!.id))
-      throw new AppError(404, '无法添加此 key，请管理员先登记并分配给你，或设置为待认领');
-    const claimed = db
-      .prepare('UPDATE api_keys SET owner_id=? WHERE id=? AND (owner_id IS NULL OR owner_id=?)')
-      .run(req.currentUser!.id, row.id, req.currentUser!.id);
-    if (!claimed.changes) throw new AppError(409, '此 key 已被认领');
-    audit(req.currentUser!.username, 'claim_key', `认领 ${getKey(row.id).name}`);
-    res.json(publicKey(getKey(row.id)));
-  });
+  // Everything below is the admin app.
+  api.use(requireAdmin);
   api.get('/usage', (req, res) => {
     const query = z
       .object({
@@ -192,8 +186,8 @@ export function createApp() {
       })
       .parse(req.query);
     res.json(
-      usageFor(
-        req.currentUser!,
+      usageForKeys(
+        keyRows(),
         query.from || addDays(dateInZone(), -29),
         query.to || dateInZone(),
         query.keyId,
@@ -201,7 +195,7 @@ export function createApp() {
       ),
     );
   });
-  // Earliest ledger day among the keys this user can see; drives the 「全部」 time range.
+  // Earliest ledger day among all keys; drives the 「全部」 time range.
   function firstUsageDate(keyIds: string[]): string | null {
     if (!keyIds.length) return null;
     const row = db
@@ -215,13 +209,10 @@ export function createApp() {
     const query = z
       .object({ days: z.coerce.number().int().min(1).max(366).default(7), keyId: z.string().optional() })
       .parse(req.query);
-    const admin = req.currentUser!.role === 'admin';
-    const accounts = admin
-      ? (db.prepare('SELECT * FROM accounts ORDER BY created_at DESC').all() as unknown as AccountRow[]).map(
-          publicAccount,
-        )
-      : [];
-    const keys = keyRows(req.currentUser!).map(publicKey);
+    const accounts = (
+      db.prepare('SELECT * FROM accounts ORDER BY created_at DESC').all() as unknown as AccountRow[]
+    ).map(publicAccount);
+    const keys = keyRows().map(publicKey);
     const syncs = keys
       .map((k) => k.lastSyncAt)
       .filter((s): s is string => !!s)
@@ -229,10 +220,10 @@ export function createApp() {
     res.json({
       accounts,
       keys,
-      usage: usageFor(req.currentUser!, addDays(dateInZone(), 1 - query.days), dateInZone(), query.keyId),
-      usersCount: admin
-        ? (db.prepare("SELECT COUNT(*) count FROM users WHERE role='user'").get() as { count: number }).count
-        : 0,
+      usage: usageForKeys(keyRows(), addDays(dateInZone(), 1 - query.days), dateInZone(), query.keyId),
+      usersCount: (
+        db.prepare("SELECT COUNT(*) count FROM users WHERE role='user'").get() as { count: number }
+      ).count,
       lastSyncAt: syncs[0] || null,
       firstUsageDate: firstUsageDate(keys.map((k) => k.id)),
     });
@@ -521,29 +512,34 @@ export function createApp() {
       ),
     ),
   );
+  // Key owners: display names only, used to label who a key belongs to.
   api.post('/admin/users', (req, res) => {
-    const input = userInput.parse(req.body);
-    const user = createUser(input.username, input.password, input.displayName);
-    audit(req.currentUser!.username, 'create_user', input.username);
+    const input = z.object({ displayName }).parse(req.body);
+    const user = createOwner(input.displayName);
+    audit(req.currentUser!.username, 'create_owner', input.displayName);
     res.status(201).json(publicUser(user));
   });
-  api.patch('/admin/users/:id', (req, res) => {
-    const input = z
-      .object({ displayName: displayName.optional(), password: password.optional() })
-      .parse(req.body);
-    const user = db.prepare('SELECT * FROM users WHERE id=?').get(req.params.id as string) as unknown as
+  function getOwner(id: string): UserRow {
+    const user = db.prepare("SELECT * FROM users WHERE id=? AND role='user'").get(id) as unknown as
       UserRow | undefined;
-    if (!user) throw new AppError(404, '用户不存在');
+    if (!user) throw new AppError(404, '归属人不存在');
+    return user;
+  }
+  api.patch('/admin/users/:id', (req, res) => {
+    const input = z.object({ displayName }).parse(req.body);
+    const user = getOwner(req.params.id as string);
+    db.prepare('UPDATE users SET display_name=? WHERE id=?').run(input.displayName, user.id);
+    audit(req.currentUser!.username, 'update_owner', `${user.display_name} → ${input.displayName}`);
+    res.json(publicUser(getOwner(user.id)));
+  });
+  api.delete('/admin/users/:id', (req, res) => {
+    const user = getOwner(req.params.id as string);
     transaction(() => {
-      db.prepare('UPDATE users SET display_name=?,password_hash=? WHERE id=?').run(
-        input.displayName ?? user.display_name,
-        input.password ? hashPassword(input.password) : user.password_hash,
-        user.id,
-      );
-      if (input.password) db.prepare('DELETE FROM sessions WHERE user_id=?').run(user.id);
+      db.prepare('UPDATE api_keys SET owner_id=NULL WHERE owner_id=?').run(user.id);
+      db.prepare('DELETE FROM users WHERE id=?').run(user.id);
     });
-    audit(req.currentUser!.username, 'update_user', user.username);
-    res.json(publicUser(db.prepare('SELECT * FROM users WHERE id=?').get(user.id) as unknown as UserRow));
+    audit(req.currentUser!.username, 'delete_owner', user.display_name);
+    res.json({ ok: true });
   });
   api.get('/admin/notifications', (_req, res) => res.json(publicNotifications()));
   const feishuDomain = z.enum(['feishu', 'lark']);

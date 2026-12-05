@@ -8,6 +8,7 @@ import {
   cardSummary,
   color,
   count,
+  md as cardMd,
   money as cardMoney,
   pageUrl,
   remainingText,
@@ -316,6 +317,55 @@ export function sendTestNotification(): Promise<void> {
     notes: ['DeepSeek Balance · 管理端通知'],
     ...(link ? { link: { text: '打开管理端', url: link } } : {}),
   });
+}
+const SYNC_ALERT_INTERVAL = 12 * 3600000;
+const syncAlertState = () => getSetting<Record<string, string>>('sync_alerts', {});
+/** Whether admin alerts are switched on and the Feishu app is fully configured. */
+function alertsReady(): boolean {
+  const settings = storedNotifications();
+  return settings.enabled && !!settings.appId && !!settings.appSecret && !!settings.chatId;
+}
+/**
+ * Tells the admin group that an official account stopped syncing (usually an expired login token).
+ * At most once per account every 12 hours; never throws.
+ */
+export async function notifySyncFailure(
+  account: { id: string; name: string },
+  message: string,
+): Promise<void> {
+  if (!alertsReady()) return;
+  const state = syncAlertState();
+  const last = state[account.id];
+  if (last && Date.now() - Date.parse(last) < SYNC_ALERT_INTERVAL) return;
+  setSetting('sync_alerts', { ...state, [account.id]: new Date().toISOString() });
+  const tokenProblem = /Token|凭据|登录|401|403/.test(message);
+  const link = pageUrl('admin');
+  await sendNotification('sync_error', {
+    title: `⚠️ 官方账号同步失败 · ${account.name}`,
+    template: 'red',
+    intro: tokenProblem
+      ? '官方登录 Token 可能已过期。请在管理端「官方账号」编辑该账号，重新登录后保存。'
+      : '无法从 DeepSeek 拉取最新余额和用量，成员看到的仍是上次同步的数据。',
+    stats: [
+      { label: '官方账号', value: `**${cardMd(account.name)}**` },
+      { label: '错误', value: color(cardMd(message.slice(0, 200)), 'red') },
+    ],
+    notes: ['12 小时内同一账号不重复提醒；恢复同步后会再通知一次。'],
+    ...(link ? { link: { text: '处理官方账号', url: link.replace(/overview$/, 'accounts') } } : {}),
+  }).catch(() => {});
+}
+/** Clears the failure state and announces recovery if a failure had been reported. Never throws. */
+export async function notifySyncRecovered(account: { id: string; name: string }): Promise<void> {
+  const state = syncAlertState();
+  if (!state[account.id]) return;
+  const { [account.id]: _reported, ...rest } = state;
+  setSetting('sync_alerts', rest);
+  if (!alertsReady()) return;
+  await sendNotification('sync_ok', {
+    title: `✅ 官方账号已恢复同步 · ${account.name}`,
+    template: 'green',
+    intro: '余额和用量已重新同步，成员看到的数据已更新。',
+  }).catch(() => {});
 }
 let checkingAlerts = false;
 export async function checkBalanceAlerts(): Promise<void> {

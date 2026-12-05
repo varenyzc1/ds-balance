@@ -3,6 +3,7 @@ import { db, transaction, type AccountRow } from './db.js';
 import { decrypt, money, AppError } from './security.js';
 import { getAccount, keyRows, addDays, dateInZone } from './queries.js';
 import * as official from './deepseek.js';
+import { notifySyncFailure, notifySyncRecovered } from './notifications.js';
 import type { SyncResult } from '@ds-balance/shared';
 const syncing = new Set<string>();
 export function credentials(account: AccountRow): official.DeepSeekCredentials {
@@ -141,6 +142,7 @@ export async function syncAccount(id: string): Promise<SyncResult> {
       warning || null,
       id,
     );
+    await notifySyncRecovered(account);
     return { accountId: id, ok: true, message, records: count };
   } catch (error) {
     // Adapter errors contain no credentials. Avoid exposing unexpected network bodies.
@@ -149,6 +151,7 @@ export async function syncAccount(id: string): Promise<SyncResult> {
       message.slice(0, 500),
       id,
     );
+    await notifySyncFailure(account, message);
     return { accountId: id, ok: false, message, records: 0 };
   } finally {
     syncing.delete(id);

@@ -10,7 +10,7 @@ async function login(page: Page, username: string, password: string, chart = tru
 async function noOverflow(page: Page) {
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);
 }
-test('desktop admin navigation; members are sent to the portal', async ({ page }) => {
+test('desktop admin navigation; only administrators can sign in', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));
   await page.setViewportSize({ width: 1440, height: 1000 });
@@ -21,7 +21,7 @@ test('desktop admin navigation; members are sent to the portal', async ({ page }
   for (const [route, title] of [
     ['keys', 'Key 与预算'],
     ['accounts', '官方账号'],
-    ['users', '用户管理'],
+    ['owners', '归属人'],
     ['notifications', '告警与日报'],
     ['settings', '系统设置'],
   ]) {
@@ -29,12 +29,12 @@ test('desktop admin navigation; members are sent to the portal', async ({ page }
     await expect(page.getByRole('heading', { name: title, exact: true, level: 1 })).toBeVisible();
     await noOverflow(page);
   }
-  // Members can no longer sign in to the admin app; they use the login-free portal.
+  // Owners are labels without passwords; anything but the admin account is rejected.
   await page.getByRole('button', { name: '退出登录' }).filter({ visible: true }).first().click();
   await page.getByLabel('用户名', { exact: true }).fill('partner');
   await page.getByLabel('密码', { exact: true }).fill('DemoPartner2026!');
   await page.getByRole('button', { name: '登录', exact: true }).click();
-  await expect(page.getByText('管理端仅限管理员登录')).toBeVisible();
+  await expect(page.getByText('用户名或密码错误')).toBeVisible();
   expect(errors).toEqual([]);
 });
 test('mobile admin pages fit 390px', async ({ page }) => {
@@ -54,7 +54,7 @@ test('mobile admin pages fit 390px', async ({ page }) => {
   await expect(page.getByRole('dialog')).toBeVisible();
   await noOverflow(page);
   await page.getByRole('button', { name: '关闭', exact: true }).click();
-  for (const route of ['keys', 'users', 'notifications', 'settings']) {
+  for (const route of ['keys', 'owners', 'notifications', 'settings']) {
     await page.goto(`/admin/${route}`);
     await expect(page.locator('main h1')).toBeVisible();
     await noOverflow(page);
@@ -76,6 +76,9 @@ for (const [label, width, height] of [
     await page
       .getByLabel('API Key', { exact: true })
       .fill('sk-demo-key-0-for-preview-only\nsk-demo-key-1-for-preview-only\nsk-not-registered-12345');
+    // Off by default (shared computers); opt in so the reload below keeps the keys.
+    await expect(page.getByLabel('在本浏览器记住这些 Key')).not.toBeChecked();
+    await page.getByLabel('在本浏览器记住这些 Key').check();
     await page.getByRole('button', { name: '查询用量' }).click();
     await expect(page.getByRole('heading', { level: 1, name: '我的用量' })).toBeVisible();
     await expect(page.locator('.recharts-bar-rectangle').first()).toBeVisible();

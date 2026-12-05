@@ -1,15 +1,15 @@
 import { randomUUID } from 'node:crypto';
 import { db, transaction, audit } from './db.js';
 import { config } from './config.js';
-import { createUser } from './auth.js';
+import { createAdmin, createOwner } from './auth.js';
 import { encrypt, fingerprint, money } from './security.js';
 import { dateInZone, addDays } from './queries.js';
 export function seedDemo(): void {
   if (!config.demo || db.prepare('SELECT id FROM users LIMIT 1').get()) return;
   transaction(() => {
-    createUser('admin', 'DemoAdmin2026!', '管理员', 'admin');
-    const partner = createUser('partner', 'DemoPartner2026!', '林合伙人');
-    const other = createUser('designer', 'DemoDesigner2026!', '设计团队');
+    createAdmin('admin', 'DemoAdmin2026!', '管理员');
+    const partner = createOwner('林合伙人');
+    const other = createOwner('设计团队');
     const today = dateInZone(),
       now = new Date().toISOString();
     const accountIds = [randomUUID(), randomUUID()];

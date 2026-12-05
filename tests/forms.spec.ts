@@ -1,20 +1,19 @@
 import { test, expect } from '@playwright/test';
-test('admin forms create an account and key; the member sees it on the user portal', async ({ page }) => {
+test('admin forms create an owner, account and key; the holder sees it on the user portal', async ({
+  page,
+}) => {
   const suffix = Date.now().toString();
-  const username = `tester${suffix}`,
-    name = `表单测试${suffix}`,
+  const name = `表单测试${suffix}`,
     keyName = `测试key${suffix}`;
   await page.goto('/admin');
   await page.getByLabel('用户名', { exact: true }).fill('admin');
   await page.getByLabel('密码', { exact: true }).fill('DemoAdmin2026!');
   await page.getByRole('button', { name: '登录', exact: true }).click();
   await expect(page).toHaveURL(/admin\/overview/);
-  await page.goto('/admin/users');
-  await page.getByRole('button', { name: '创建用户' }).click();
-  await page.getByLabel('登录用户名').fill(username);
-  await page.getByLabel('显示名称', { exact: true }).fill(name);
-  await page.getByLabel('初始密码').fill('FormTestPassword2026!');
-  await page.getByRole('button', { name: '保存成员' }).click();
+  await page.goto('/admin/owners');
+  await page.getByRole('button', { name: '添加归属人' }).click();
+  await page.getByRole('dialog').getByLabel('名称').fill(name);
+  await page.getByRole('dialog').getByRole('button', { name: '保存', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await expect(page.getByText(name, { exact: true })).toBeVisible();
   await page.goto('/admin/accounts');
@@ -31,8 +30,8 @@ test('admin forms create an account and key; the member sees it on the user port
   await page.getByRole('option', { name: `${name} · CNY`, exact: true }).click();
   await page.getByLabel('显示名称', { exact: true }).fill(keyName);
   await page.getByLabel('官方 Key 名称', { exact: true }).fill(keyName);
-  await page.getByLabel('分配成员').click();
-  await page.getByRole('option', { name: `${name}（${username}）`, exact: true }).click();
+  await page.getByRole('dialog').getByLabel('归属人').click();
+  await page.getByRole('option', { name, exact: true }).click();
   await page.locator('input[name="budget"]').fill('12.34');
   const fullKey = `sk-form-test-${suffix}`;
   await page.getByRole('dialog').locator('input[name="apiKey"]').fill(fullKey);
@@ -52,6 +51,10 @@ test('admin forms create an account and key; the member sees it on the user port
   await page.getByRole('button', { name: '确认删除', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
   await page.goto('/admin/accounts');
+  await page.getByRole('button', { name: `删除 ${name}`, exact: true }).click();
+  await page.getByRole('button', { name: '确认删除', exact: true }).click();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
+  await page.goto('/admin/owners');
   await page.getByRole('button', { name: `删除 ${name}`, exact: true }).click();
   await page.getByRole('button', { name: '确认删除', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);

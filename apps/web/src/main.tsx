@@ -18,7 +18,7 @@ import {
 } from 'lucide-react';
 import type { SessionResponse, SetupStatus } from '@ds-balance/shared';
 import { api, ApiError, setSession } from './api';
-import { DashboardPage, KeysPage, AccountsPage, UsersPage, NotificationsPage, SettingsPage } from './pages';
+import { DashboardPage, KeysPage, AccountsPage, OwnersPage, NotificationsPage, SettingsPage } from './pages';
 import { AppContext, ErrorBox, Loading } from './ui';
 import { WhaleMark } from './widgets';
 import './styles.css';
@@ -155,19 +155,13 @@ function Shell({
     return () => clearTimeout(timer);
   }, [toast]);
   useEffect(() => setMobile(false), [location.pathname]);
-  const admin = session.user.role === 'admin';
-  const prefix = admin ? '/admin' : '/app';
   const nav = [
-    { path: `${prefix}/overview`, title: '用量信息', icon: LayoutDashboard },
-    { path: `${prefix}/keys`, title: admin ? 'Key 与预算' : '我的 API Keys', icon: KeyRound },
-    ...(admin
-      ? [
-          { path: '/admin/accounts', title: '官方账号', icon: CreditCard },
-          { path: '/admin/users', title: '用户管理', icon: Users },
-          { path: '/admin/notifications', title: '告警与日报', icon: Bell },
-          { path: '/admin/settings', title: '系统设置', icon: Settings },
-        ]
-      : []),
+    { path: '/admin/overview', title: '用量信息', icon: LayoutDashboard },
+    { path: '/admin/keys', title: 'Key 与预算', icon: KeyRound },
+    { path: '/admin/accounts', title: '官方账号', icon: CreditCard },
+    { path: '/admin/owners', title: '归属人', icon: Users },
+    { path: '/admin/notifications', title: '告警与日报', icon: Bell },
+    { path: '/admin/settings', title: '系统设置', icon: Settings },
   ];
   return (
     <AppContext.Provider value={{ session, notify }}>
@@ -176,7 +170,7 @@ function Shell({
           <button className="sidebar-shade" aria-label="关闭菜单" onClick={() => setMobile(false)} />
         )}
         <aside className={`sidebar ${mobile ? 'open' : ''}`}>
-          <NavLink to={prefix} className="brand">
+          <NavLink to="/admin/overview" className="brand">
             <span className="brand-symbol">
               <WhaleMark />
             </span>
@@ -200,7 +194,7 @@ function Shell({
             <span className="avatar">{session.user.displayName.slice(0, 1).toUpperCase()}</span>
             <span className="sidebar-user-meta">
               <strong>{session.user.displayName}</strong>
-              <small>{admin ? '管理员' : '成员'}</small>
+              <small>管理员</small>
             </span>
             <button
               className="icon-button"
@@ -232,7 +226,7 @@ function Shell({
               <span>{nav.find((n) => n.path === location.pathname)?.title || '数据概览'}</span>
             </div>
             <div className="user-menu">
-              <span className="role-badge">{admin ? '管理员' : '成员'}</span>
+              <span className="role-badge">管理员</span>
               <span className="avatar">{session.user.displayName.slice(0, 1).toUpperCase()}</span>
               <span className="username">{session.user.displayName}</span>
               <button
@@ -258,39 +252,14 @@ function Shell({
           <main className="content">
             {demo && <DemoNotice />}
             <Routes>
-              <Route
-                path="/app/*"
-                element={
-                  admin ? (
-                    <Navigate to="/admin/overview" replace />
-                  ) : (
-                    <Routes>
-                      <Route path="overview" element={<DashboardPage />} />
-                      <Route path="keys" element={<KeysPage />} />
-                      <Route path="*" element={<Navigate to="/app/overview" replace />} />
-                    </Routes>
-                  )
-                }
-              />
-              <Route
-                path="/admin/*"
-                element={
-                  admin ? (
-                    <Routes>
-                      <Route path="overview" element={<DashboardPage />} />
-                      <Route path="keys" element={<KeysPage />} />
-                      <Route path="accounts" element={<AccountsPage />} />
-                      <Route path="users" element={<UsersPage />} />
-                      <Route path="notifications" element={<NotificationsPage />} />
-                      <Route path="settings" element={<SettingsPage />} />
-                      <Route path="*" element={<Navigate to="/admin/overview" replace />} />
-                    </Routes>
-                  ) : (
-                    <Navigate to="/app/overview" replace />
-                  )
-                }
-              />
-              <Route path="*" element={<Navigate to={`${prefix}/overview`} replace />} />
+              <Route path="/admin/overview" element={<DashboardPage />} />
+              <Route path="/admin/keys" element={<KeysPage />} />
+              <Route path="/admin/accounts" element={<AccountsPage />} />
+              <Route path="/admin/owners" element={<OwnersPage />} />
+              <Route path="/admin/users" element={<Navigate to="/admin/owners" replace />} />
+              <Route path="/admin/notifications" element={<NotificationsPage />} />
+              <Route path="/admin/settings" element={<SettingsPage />} />
+              <Route path="*" element={<Navigate to="/admin/overview" replace />} />
             </Routes>
           </main>
           <footer className="page-footer">
@@ -317,19 +286,10 @@ function App() {
   const [error, setError] = useState('');
   const navigate = useNavigate();
   const accept = async (value: SessionResponse) => {
-    if (value.user.role !== 'admin') {
-      // Members no longer sign in here: the user portal looks keys up without an account.
-      setSession(value);
-      await api('/auth/logout', 'POST').catch(() => {});
-      setSession(null);
-      throw new Error(
-        '管理端仅限管理员登录。查询自己 Key 的用量请访问用户端，直接填写 API Key 即可，无需账号。',
-      );
-    }
     setSession(value);
     updateSession(value);
     setSetup(false);
-    navigate(value.user.role === 'admin' ? '/admin/overview' : '/app/overview', { replace: true });
+    navigate('/admin/overview', { replace: true });
   };
   async function init() {
     setLoading(true);
@@ -341,10 +301,8 @@ function App() {
       if (!status.needsSetup) {
         try {
           const current = await api<SessionResponse>('/auth/me');
-          if (current.user.role === 'admin') {
-            setSession(current);
-            updateSession(current);
-          }
+          setSession(current);
+          updateSession(current);
         } catch (e) {
           if (!(e instanceof ApiError && e.status === 401)) throw e;
         }

@@ -63,7 +63,7 @@ function KeyEntry({
   onAdd: (keys: string[], remember: boolean) => void;
 }) {
   const [error, setError] = useState('');
-  const [remember, setRemember] = useState(true);
+  const [remember, setRemember] = useState(false);
   function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const text = String(new FormData(e.currentTarget).get('keys') || '');
@@ -92,6 +92,7 @@ function KeyEntry({
         <label className="portal-remember">
           <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
           在本浏览器记住这些 Key
+          <small>（公用电脑请勿勾选）</small>
         </label>
       )}
       <ErrorBox error={error} />
@@ -263,8 +264,9 @@ function Report({
           </ul>
           {data?.results.some((r) => r.status !== 'ok') && (
             <p className="muted small portal-hint">
-              「未登记」表示管理员还没有登记这个 Key 的完整值，「已停用」表示管理员已关闭该
-              Key。请联系管理员处理。
+              「未登记」：团队账号里找不到这个 Key。请确认粘贴的是完整
+              Key；确认无误的话，请联系管理员在管理端「Key 与预算」中为它填写完整 API
+              Key。「暂未验证」：暂时无法向 DeepSeek 验证，请稍后点右上角刷新。
             </p>
           )}
           <div className="portal-key-actions">

@@ -19,17 +19,24 @@ export const publicUser = (row: UserRow): User => ({
   role: row.role,
   createdAt: row.created_at,
 });
-export function createUser(
+export function createAdmin(username: string, password: string, displayName: string): UserRow {
+  return insertUser(username, displayName, hashPassword(password), 'admin');
+}
+/** A key owner is only a label on keys: no password, cannot sign in. */
+export function createOwner(displayName: string): UserRow {
+  return insertUser(`owner-${randomUUID().slice(0, 8)}`, displayName, '', 'user');
+}
+function insertUser(
   username: string,
-  password: string,
   displayName: string,
-  role: 'admin' | 'user' = 'user',
+  passwordHash: string,
+  role: 'admin' | 'user',
 ): UserRow {
   const row: UserRow = {
     id: randomUUID(),
     username,
     display_name: displayName,
-    password_hash: hashPassword(password),
+    password_hash: passwordHash,
     role,
     created_at: new Date().toISOString(),
   };
@@ -68,10 +75,13 @@ export function loadSession(req: Request, _res: Response, next: NextFunction): v
       .prepare('SELECT user_id,csrf_token FROM sessions WHERE token_hash=? AND expires_at>?')
       .get(fingerprint(token), new Date().toISOString()) as
       { user_id: string; csrf_token: string } | undefined;
-    if (session) {
-      req.currentUser = db
-        .prepare('SELECT * FROM users WHERE id=?')
-        .get(session.user_id) as unknown as UserRow;
+    // Only administrators sign in; a leftover session of a former member account is ignored.
+    const user = session
+      ? (db.prepare("SELECT * FROM users WHERE id=? AND role='admin'").get(session.user_id) as unknown as
+          UserRow | undefined)
+      : undefined;
+    if (session && user) {
+      req.currentUser = user;
       req.csrfToken = session.csrf_token;
     }
   }
