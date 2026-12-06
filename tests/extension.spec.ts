@@ -400,6 +400,9 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   // Rename back (the other tests use the demo names), then the official dialog is one click away.
   await takeover.getByLabel('API Key 名称（官网）').fill('demo-0');
   await takeover.getByRole('button', { name: '保存', exact: true }).click();
+  // Wait for the reload: until then the old 'demo-0-renamed' row also matches 'demo-0'.
+  await expect(page.locator('#ds-balance-extension .toast')).toContainText('官网名称已改为「demo-0」');
+  await expect(page.locator('tr', { hasText: 'demo-0-renamed' })).toHaveCount(0);
   await expect(badgeOf('demo-0')).toContainText('剩余');
   await editOf('demo-0').click();
   await takeover.getByRole('button', { name: '使用官方编辑' }).click();
