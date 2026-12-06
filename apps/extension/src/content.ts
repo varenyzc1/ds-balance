@@ -29,6 +29,12 @@ import { panelCss, badgeCss } from './styles';
 interface OfficialKeyLite {
   name: string;
   maskedKey: string;
+  /** As the official API returns them; needed to rename the key on DeepSeek. */
+  trackingId: string | null;
+  sensitiveId: string;
+  createdAt: number | null;
+  /** App-managed (DeepSeek Harness) keys cannot be edited on the official page either. */
+  dsh: boolean;
 }
 const state: {
   settings: Settings | null;
@@ -149,12 +155,62 @@ async function readOfficialKeys(token: string): Promise<{ keys: OfficialKeyLite[
             : tracking;
       if (!name) return [];
       const masked = typeof key.sensitive_id === 'string' ? key.sensitive_id : '';
-      return [{ name, maskedKey: masked.length > 10 ? `${masked.slice(0, 6)}****${masked.slice(-4)}` : '' }];
+      return [
+        {
+          name,
+          maskedKey: masked.length > 10 ? `${masked.slice(0, 6)}****${masked.slice(-4)}` : '',
+          trackingId: tracking || null,
+          sensitiveId: masked,
+          createdAt: typeof key.created_at === 'number' ? key.created_at : null,
+          dsh: key.key_type === 'DSH',
+        },
+      ];
     });
     return { keys, error: '' };
   } catch (error) {
     return { keys: [], error: (error as Error).message || '请求失败' };
   }
+}
+/**
+ * Renames a key on DeepSeek with the page's own login, the same request the official 「编辑」 dialog sends
+ * (POST /api/v0/users/edit_api_keys, action update; biz_code 2 means the name is too long).
+ */
+async function renameOfficialKey(key: OfficialKeyLite, name: string): Promise<void> {
+  const token = readPageToken();
+  if (!token) throw new ApiFailure(0, '没有读到官网的登录 Token，请刷新官网后再试');
+  let response: Response;
+  try {
+    response = await fetch('/api/v0/users/edit_api_keys', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'x-client-platform': 'web',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        action: 'update',
+        name,
+        redacted_key: key.sensitiveId,
+        created_at: key.createdAt,
+        tracking_id: key.trackingId,
+      }),
+    });
+  } catch {
+    throw new ApiFailure(0, '连不上 DeepSeek，官网名称没有修改');
+  }
+  const body = (await response.json().catch(() => null)) as {
+    code?: number;
+    msg?: string;
+    data?: { biz_code?: number; biz_msg?: string };
+  } | null;
+  const biz = body?.data?.biz_code;
+  if (response.ok && body?.code === 0 && (biz === 0 || biz === undefined)) return;
+  if (biz === 2) throw new ApiFailure(0, 'API Key 名称太长，官网没有修改');
+  throw new ApiFailure(
+    0,
+    `官网没有修改名称：${body?.data?.biz_msg || body?.msg || `HTTP ${response.status}`}`,
+  );
 }
 /** Accounts the admin picked by hand, per official login (by token fingerprint). */
 async function readPicks(): Promise<Record<string, string>> {
@@ -511,8 +567,16 @@ function forecastLabel(key: ApiKey): string | null {
   return f.daysLeft > 365 ? '一年以上用不完' : `约 ${f.daysLeft} 天后用完`;
 }
 
+/** A short message above the launcher that goes away by itself (the panel would cover the table). */
+let toast: { text: string; timer: number } | null = null;
+function showToast(text: string): void {
+  if (toast) window.clearTimeout(toast.timer);
+  toast = { text, timer: window.setTimeout(() => ((toast = null), render()), 6000) };
+  render();
+}
 function render(): void {
   view.replaceChildren(launcher());
+  if (toast && !state.open) view.append(h('p', { className: 'toast', role: 'status' }, toast.text));
   if (!state.open) return;
   const body = h('div', { className: 'panel', role: 'dialog', 'aria-label': 'DS Balance 助手' });
   body.append(
@@ -602,14 +666,27 @@ function render(): void {
 }
 
 /* ---------- key editor ---------- */
-function openEditor(key: ApiKey | null, official?: OfficialKeyLite): void {
+function openEditor(
+  key: ApiKey | null,
+  givenOfficial?: OfficialKeyLite,
+  officialButton?: Element | null,
+): void {
   const context = state.context;
   const a = account();
   if (!context || !a) return;
+  const official = givenOfficial ?? state.officialKeys.find((k) => k.name === key?.officialKeyName);
+  const renamable = !!official && !official.dsh && !!official.trackingId;
   const currency = key?.currency ?? a.currency;
   const field = (label: string, input: HTMLElement, hint?: string) =>
     h('label', {}, h('span', {}, label), input, hint ? h('small', {}, hint) : null);
   const name = h('input', { value: key?.name ?? official?.name ?? '', required: true, maxLength: 80 });
+  const officialName = h('input', { value: official?.name ?? '', required: true, maxLength: 128 });
+  // While the display name just repeats the official one, renaming the key renames both.
+  let mirrored = name.value === officialName.value;
+  name.addEventListener('input', () => (mirrored = name.value === officialName.value));
+  officialName.addEventListener('input', () => {
+    if (mirrored) name.value = officialName.value;
+  });
   const owner = h(
     'select',
     {},
@@ -665,19 +742,39 @@ function openEditor(key: ApiKey | null, official?: OfficialKeyLite): void {
             : {}),
           ...(note.value.trim() ? { budgetNote: note.value.trim() } : {}),
         };
+        const newOfficial = officialName.value.trim();
+        const renaming = renamable && newOfficial !== official!.name;
+        let renamed = false;
         try {
+          if (renaming) {
+            await renameOfficialKey(official!, newOfficial);
+            renamed = true;
+            if (key)
+              await callApi('POST', `/admin/ext/keys/${key.id}/official-name`, {
+                officialKeyName: newOfficial,
+              });
+          }
           if (key) await callApi('PATCH', `/admin/keys/${key.id}`, body);
           else
             await callApi('POST', '/admin/keys', {
               ...body,
               accountId: a.id,
-              officialKeyName: official!.name,
+              officialKeyName: renaming ? newOfficial : official!.name,
             });
           close();
-          state.notice = { text: key ? `已保存「${body.name}」` : `已登记「${body.name}」`, tone: 'ok' };
+          const text = key ? `已保存「${body.name}」` : `已登记「${body.name}」`;
+          if (renamed) {
+            // The official table still holds the old name; reload it, and say so after the reload.
+            sessionStorage.setItem('dsb-notice', `${text}，官网名称已改为「${newOfficial}」`);
+            location.reload();
+            return;
+          }
+          state.notice = { text, tone: 'ok' };
           await refresh();
         } catch (failure) {
-          error.textContent = (failure as Error).message;
+          if (renamed)
+            error.textContent = `官网名称已改为「${newOfficial}」，但 DS Balance 没有保存：${(failure as Error).message}。请再点一次保存（不要刷新页面）。`;
+          else error.textContent = (failure as Error).message;
           save.disabled = false;
         }
       },
@@ -695,7 +792,10 @@ function openEditor(key: ApiKey | null, official?: OfficialKeyLite): void {
           `${key.maskedKey} · 已用 ${money(key.used, currency)}${key.budget > 0 ? ` · 剩余 ${money(key.remaining, currency)}` : ''}`,
         )
       : h('p', { className: 'muted' }, `将登记到官方账号「${a.name}」，同步后开始记账。`),
-    field('显示名称', name),
+    renamable
+      ? field('API Key 名称（官网）', officialName, '修改后会同时改掉 DeepSeek 官网上的名称，账本照常保留')
+      : null,
+    field('显示名称（DS Balance）', name),
     field('归属人', owner, '新增归属人请到管理端「归属人」页面'),
     h('div', { className: 'grid' }, field(`预算（${currency}）`, budget), field('低余额阈值', threshold)),
     field(
@@ -708,7 +808,28 @@ function openEditor(key: ApiKey | null, official?: OfficialKeyLite): void {
     field('调整说明', note, '选填，预算或阈值变化时记入调整记录'),
     h('label', { className: 'check' }, enabled, h('span', {}, '启用监控与告警')),
     error,
-    h('div', { className: 'row end' }, h('button', { type: 'button', onClick: close }, '取消'), save),
+    h(
+      'div',
+      { className: 'row end' },
+      officialButton
+        ? h(
+            'button',
+            {
+              type: 'button',
+              className: 'link start',
+              title: '打开 DeepSeek 自己的编辑窗口（例如修改实验性设置）',
+              onClick: () => {
+                close();
+                passThrough = officialButton;
+                (officialButton as HTMLElement).click();
+              },
+            },
+            '使用官方编辑',
+          )
+        : null,
+      h('button', { type: 'button', onClick: close }, '取消'),
+      save,
+    ),
     key ? history : null,
   );
   dialogLayer.replaceChildren(
@@ -756,13 +877,17 @@ function openEditor(key: ApiKey | null, official?: OfficialKeyLite): void {
       .catch(() => {});
 }
 
-/* ---------- inline badges next to key names ---------- */
+/* ---------- the official API keys page: a DS Balance column, and our editor in place of theirs ---------- */
 const BADGE = 'dsb-key-badge';
+/** Marks the header, cells and col this extension adds to the official table. */
+const OURS = 'data-dsb';
 let badgeTimer = 0;
 function scheduleBadges(): void {
   window.clearTimeout(badgeTimer);
   badgeTimer = window.setTimeout(placeBadges, 300);
 }
+/** Only the API keys page; the usage page (filters, charts) is left alone. */
+const onKeyPages = () => /\/api[_-]?keys/i.test(location.pathname);
 const normalize = (text: string) => text.replace(/\s+/g, ' ').trim();
 const CELL = 'td, th, [role="cell"], [role="gridcell"]';
 const ROW = 'tr, [role="row"]';
@@ -777,13 +902,91 @@ function maskMatches(text: string, mask: string): boolean {
     text.endsWith(mask.slice(-4))
   );
 }
+const ownCells = (row: Element) => [...row.children].filter((c) => !c.hasAttribute(OURS));
+/** The official key a table row shows: by the name cell, else by the redacted key. */
+function officialForRow(row: Element): OfficialKeyLite | null {
+  const cells = ownCells(row);
+  if (cells.length < 2) return null;
+  const first = cells[0]!;
+  const titled = first.querySelector('[title]')?.getAttribute('title') ?? '';
+  const name = normalize(titled || first.textContent || '');
+  const byName = state.officialKeys.find((k) => k.name === name);
+  if (byName) return byName;
+  for (const cell of cells) {
+    const text = normalize(cell.textContent ?? '');
+    const byMask = state.officialKeys.find((k) => maskMatches(text, k.maskedKey));
+    if (byMask) return byMask;
+  }
+  return null;
+}
+/** The official keys table (div.ds-table > table), when the page shows one with our keys in it. */
+function officialTable(): HTMLTableElement | null {
+  for (const table of document.querySelectorAll<HTMLTableElement>('.ds-table table, table')) {
+    const rows = table.tBodies[0]?.rows;
+    if (table.tHead?.rows[0] && rows && [...rows].some((row) => officialForRow(row))) return table;
+  }
+  return null;
+}
 function placeBadges(): void {
-  const enabled = state.settings?.inline && account();
+  const enabled = state.settings?.inline && onKeyPages() && account();
   if (!enabled) {
-    document.querySelectorAll(BADGE).forEach((el) => el.remove());
+    document.querySelectorAll(`${BADGE}, [${OURS}]`).forEach((el) => el.remove());
     setBadgeCount(0);
     return;
   }
+  const table = officialTable();
+  setBadgeCount(table ? placeColumn(table) : placeInline());
+}
+/** Inserted just before the actions column, so the official sticky end column stays last. */
+function insertBeforeLast(parent: Element, el: Element): void {
+  const own = ownCells(parent);
+  parent.insertBefore(el, own.length > 1 ? own[own.length - 1]! : null);
+}
+function placeColumn(table: HTMLTableElement): number {
+  const registered = new Map(state.context!.keys.map((k) => [k.officialKeyName, k]));
+  const head = table.tHead!.rows[0]!;
+  if (!head.querySelector(`:scope > [${OURS}]`)) {
+    const th = document.createElement('th');
+    th.className = 'ds-table-th';
+    th.setAttribute(OURS, '');
+    th.textContent = 'DS Balance 预算';
+    insertBeforeLast(head, th);
+    const cols = table.querySelector('colgroup');
+    if (cols && !cols.querySelector(`:scope > [${OURS}]`)) {
+      const col = document.createElement('col');
+      col.setAttribute(OURS, '');
+      insertBeforeLast(cols, col);
+    }
+  }
+  let count = 0;
+  for (const row of table.tBodies[0]!.rows) {
+    const official = officialForRow(row);
+    const existing = row.querySelector<HTMLElement>(`:scope > td[${OURS}]`);
+    if (!official) {
+      // Loading or empty rows span the whole table: widen them by our column.
+      const only = ownCells(row);
+      if (only.length === 1 && (only[0] as HTMLTableCellElement).colSpan > 1 && !existing)
+        (only[0] as HTMLTableCellElement).colSpan += 1;
+      existing?.remove();
+      continue;
+    }
+    const key = registered.get(official.name) ?? null;
+    const signature = `${badgeSignature(key ?? undefined, official.name)}:${key?.ownerName ?? ''}`;
+    count++;
+    if (existing?.getAttribute('data-signature') === signature) continue;
+    const td = existing ?? document.createElement('td');
+    td.className = 'ds-table-td';
+    td.setAttribute(OURS, '');
+    td.setAttribute('data-signature', signature);
+    const el = badge(key, official, signature, true);
+    el.style.cssText = 'all: initial; display: block;';
+    td.replaceChildren(el);
+    if (!existing) insertBeforeLast(row, td);
+  }
+  return count;
+}
+/** Fallback for a page without the official table: a badge next to each key name. */
+function placeInline(): number {
   const registered = new Map(state.context!.keys.map((k) => [k.officialKeyName, k]));
   const missing = new Map(unregistered().map((k) => [k.name, k]));
   const names = new Set([...registered.keys(), ...missing.keys()]);
@@ -802,7 +1005,7 @@ function placeBadges(): void {
     if (!name) continue;
     if (
       parent.closest(
-        `#ds-balance-extension, ${BADGE}, script, style, textarea, input, select, option, svg, [contenteditable="true"]`,
+        `#ds-balance-extension, ${BADGE}, script, style, textarea, input, select, option, svg, [contenteditable="true"], [role="listbox"], [role="menu"], [role="option"]`,
       )
     )
       continue;
@@ -822,7 +1025,7 @@ function placeBadges(): void {
       continue;
     }
     existing?.remove();
-    const el = badge(registered.get(name) ?? null, missing.get(name), signature);
+    const el = badge(registered.get(name) ?? null, missing.get(name), signature, false);
     if (container.matches(CELL)) el.style.cssText = BLOCK_BADGE;
     container.append(el);
     keep.add(el);
@@ -830,7 +1033,7 @@ function placeBadges(): void {
   document.querySelectorAll(BADGE).forEach((el) => {
     if (!keep.has(el)) el.remove();
   });
-  setBadgeCount(keep.size);
+  return keep.size;
 }
 function setBadgeCount(count: number): void {
   if (state.badgeCount === count) return;
@@ -841,10 +1044,16 @@ const INLINE_BADGE = 'all: initial; display: inline-block; margin-left: 10px; ve
 const BLOCK_BADGE = 'all: initial; display: block; margin-top: 6px; max-width: 100%;';
 function badgeSignature(key: ApiKey | undefined, name: string): string {
   return key
-    ? `${key.id}:${key.budget}:${key.remaining}:${key.ownerId}:${key.forecast?.daysLeft}`
+    ? `${key.id}:${key.name}:${key.budget}:${key.remaining}:${key.ownerId}:${key.forecast?.daysLeft}`
     : `new:${name}`;
 }
-function badge(key: ApiKey | null, official: OfficialKeyLite | undefined, signature: string): HTMLElement {
+/** The budget figure for one key; in the table column also who it belongs to. */
+function badge(
+  key: ApiKey | null,
+  official: OfficialKeyLite | undefined,
+  signature: string,
+  detailed: boolean,
+): HTMLElement {
   const el = document.createElement(BADGE);
   el.setAttribute('data-signature', signature);
   el.style.cssText = INLINE_BADGE;
@@ -866,24 +1075,84 @@ function badge(key: ApiKey | null, official: OfficialKeyLite | undefined, signat
       onClick: (event: Event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (key) openEditor(key);
+        if (key) openEditor(key, official);
         else if (official) openEditor(null, official);
       },
     },
     text,
   );
   shadow.append(h('style', {}, badgeCss), button);
+  if (detailed && key)
+    shadow.append(
+      h(
+        'div',
+        { className: 'detail' },
+        [
+          key.name !== key.officialKeyName ? key.name : '',
+          key.ownerName ?? '未指定归属人',
+          key.budget > 0 ? `预算 ${money(key.budget, key.currency)}` : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+      ),
+    );
   return el;
 }
 
+/*
+ * The official 「编辑」 (first icon button in the last column) opens our editor instead, which also renames
+ * the key on DeepSeek. 「使用官方编辑」 in our editor lets one click through to theirs.
+ */
+let passThrough: Element | null = null;
+function editButtonRow(target: EventTarget | null): Element | null {
+  const button = target instanceof Element ? target.closest('button') : null;
+  const cell = button?.closest('td');
+  const row = cell?.closest('tr');
+  if (!button || !cell || !row || !row.closest('table')?.tHead) return null;
+  const own = ownCells(row);
+  if (own[own.length - 1] !== cell || cell.querySelector('button') !== button) return null;
+  return (button as HTMLButtonElement).disabled ? null : row;
+}
+window.addEventListener(
+  'click',
+  (event) => {
+    const button = event.target instanceof Element ? event.target.closest('button') : null;
+    if (button && button === passThrough) {
+      passThrough = null;
+      return;
+    }
+    if (!state.settings || !onKeyPages() || !account()) return;
+    const row = editButtonRow(event.target);
+    const official = row ? officialForRow(row) : null;
+    if (!official || official.dsh) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    const key = state.context!.keys.find((k) => k.officialKeyName === official.name) ?? null;
+    openEditor(key, official, button);
+  },
+  true,
+);
+
 /* ---------- start ---------- */
 document.documentElement.append(host);
+// A rename reloads the page; show what was saved once it is back.
+try {
+  const saved = sessionStorage.getItem('dsb-notice');
+  if (saved) {
+    sessionStorage.removeItem('dsb-notice');
+    showToast(saved);
+  }
+} catch {
+  /* storage blocked */
+}
 new MutationObserver((mutations) => {
   // Ignore our own badges being added, or the observer would keep waking itself up.
   const external = mutations.some(
     (m) =>
       m.type === 'characterData' ||
-      [...m.addedNodes, ...m.removedNodes].some((n) => !(n instanceof Element && n.localName === BADGE)),
+      [...m.addedNodes, ...m.removedNodes].some(
+        (n) => !(n instanceof Element && (n.localName === BADGE || n.hasAttribute(OURS))),
+      ),
   );
   if (external) scheduleBadges();
 }).observe(document.body, { childList: true, subtree: true, characterData: true });

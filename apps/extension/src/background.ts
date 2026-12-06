@@ -8,6 +8,7 @@ const ALLOWED = [
   /^\/admin\/accounts\/[\w-]+\/sync$/,
   /^\/admin\/keys$/,
   /^\/admin\/keys\/[\w-]+$/,
+  /^\/admin\/ext\/keys\/[\w-]+\/official-name$/,
   /^\/admin\/keys\/[\w-]+\/budget-history$/,
 ];
 

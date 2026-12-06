@@ -30,42 +30,90 @@ const test = base.extend<{ context: BrowserContext; extensionId: string }>({
 });
 
 const PAGE_TOKEN = 'page-login-token-not-real';
-const officialPage = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>API keys</title></head>
+type FakeKey = {
+  name: string;
+  tracking_id: string;
+  sensitive_id: string;
+  created_at: number;
+  shown?: string;
+};
+/**
+ * The official API keys page as DeepSeek renders it (div.ds-table > table, name / tracking id / key /
+ * created / last used / actions with an edit and a delete icon button), from the current key list.
+ * The name column clips long text, like the real one.
+ */
+const officialPage = (
+  keys: FakeKey[],
+) => `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>API keys</title></head>
 <body><script>localStorage.setItem('userToken', JSON.stringify({ value: '${PAGE_TOKEN}' }));</script>
-<style>.clip{width:90px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}td{padding:8px 12px}</style>
+<style>.clip{display:inline-block;width:90px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}td,th{padding:8px 12px;text-align:left}</style>
 <h1>API keys</h1>
-<table><tbody>
-<tr><td class="name"><div class="clip">demo-0</div></td><td>sk-dem****0000</td></tr>
-<tr><td class="name"><div class="clip">demo-1（默认）</div></td><td><span>sk-dem****0001</span></td></tr>
-<tr><td class="name"><div class="clip">new-official-key</div></td><td>sk-new****9999</td></tr>
-</tbody></table><p>说明：demo-0 不应在这句话里被标注</p></body></html>`;
+<div class="ds-table ds-table--embedded"><table><colgroup>${'<col>'.repeat(6)}</colgroup>
+<thead><tr><th class="ds-table-th">名称</th><th class="ds-table-th">Tracking ID</th><th class="ds-table-th">Key</th><th class="ds-table-th">创建日期</th><th class="ds-table-th">最新使用日期</th><th class="ds-table-th"></th></tr></thead>
+<tbody>${keys
+  .map(
+    (
+      k,
+    ) => `<tr><td class="ds-table-td"><span class="clip" title="${k.shown ?? k.name}">${k.shown ?? k.name}</span></td>
+<td class="ds-table-td">${k.tracking_id}</td><td class="ds-table-td">${k.sensitive_id.replace(/\*+/g, '*****')}</td>
+<td class="ds-table-td">2026-01-01</td><td class="ds-table-td">-</td>
+<td class="ds-table-td"><button class="official-edit" aria-label="官方编辑">✎</button><button class="official-delete" aria-label="官方删除">🗑</button></td></tr>`,
+  )
+  .join('')}</tbody></table></div>
+<p>说明：demo-0 不应在这句话里被标注</p>
+<script>document.addEventListener('click', (e) => {
+  if (e.target.closest('.official-edit')) document.body.dataset.officialEdit = String(Number(document.body.dataset.officialEdit || 0) + 1);
+});</script></body></html>`;
+const usagePage = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Usage</title></head>
+<body><script>localStorage.setItem('userToken', JSON.stringify({ value: '${PAGE_TOKEN}' }));</script>
+<div role="listbox"><div role="option">全部</div><div role="option">demo-0</div><div role="option">demo-1</div></div>
+<svg width="200" height="40"><text x="0" y="20">demo-0</text></svg>
+<ul class="legend"><li><span>demo-0</span></li><li><span>demo-1</span></li></ul></body></html>`;
 
 async function fakeOfficialSite(context: BrowserContext, { keyListFails = false } = {}) {
   const keyListAuth: string[] = [];
+  const edits: Record<string, unknown>[] = [];
+  const keys: FakeKey[] = [
+    { name: 'demo-0', tracking_id: 't0', sensitive_id: 'sk-dem********0000', created_at: 1767225600 },
+    // The page shows more than the key name here, so the redacted key has to identify the row.
+    {
+      name: 'demo-1',
+      tracking_id: 't1',
+      sensitive_id: 'sk-dem********0001',
+      created_at: 1767225601,
+      shown: 'demo-1（默认）',
+    },
+    {
+      name: 'new-official-key',
+      tracking_id: 't9',
+      sensitive_id: 'sk-new********9999',
+      created_at: 1767225609,
+    },
+  ];
   await context.route('https://platform.deepseek.com/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/v0/users/get_api_keys') {
       keyListAuth.push(route.request().headers()['authorization'] ?? '');
       if (keyListFails) return route.fulfill({ status: 500, body: 'busy' });
       return route.fulfill({
-        json: {
-          code: 0,
-          data: {
-            biz_code: 0,
-            biz_data: {
-              api_keys: [
-                { name: 'demo-0', tracking_id: 't0', sensitive_id: 'sk-dem********0000' },
-                { name: 'demo-1', tracking_id: 't1', sensitive_id: 'sk-dem********0001' },
-                { name: 'new-official-key', tracking_id: 't9', sensitive_id: 'sk-new********9999' },
-              ],
-            },
-          },
-        },
+        json: { code: 0, data: { biz_code: 0, biz_data: { api_keys: keys.map(({ shown: _, ...k }) => k) } } },
       });
     }
-    return route.fulfill({ contentType: 'text/html; charset=utf-8', body: officialPage });
+    if (url.pathname === '/api/v0/users/edit_api_keys') {
+      const body = route.request().postDataJSON() as Record<string, unknown>;
+      edits.push({ ...body, authorization: route.request().headers()['authorization'] });
+      const key = keys.find((k) => k.tracking_id === body.tracking_id);
+      if (!key || String(body.name).length > 64)
+        return route.fulfill({ json: { code: 0, data: { biz_code: 2, biz_msg: 'name too long' } } });
+      key.name = String(body.name);
+      if (key.shown) key.shown = `${key.name}（默认）`;
+      return route.fulfill({ json: { code: 0, data: { biz_code: 0, biz_data: { api_key: key } } } });
+    }
+    if (url.pathname === '/usage')
+      return route.fulfill({ contentType: 'text/html; charset=utf-8', body: usagePage });
+    return route.fulfill({ contentType: 'text/html; charset=utf-8', body: officialPage(keys) });
   });
-  return keyListAuth;
+  return Object.assign(keyListAuth, { edits });
 }
 async function adminLogin(page: Page) {
   await page.goto(`${server}/admin`);
@@ -133,16 +181,31 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   await expect(options.locator('#status')).toContainText('已连接：管理员');
   await expect(options.getByLabel('DS Balance 服务地址')).toHaveValue(server);
 
-  // The official API keys page: a badge after each key name, matched to the account by key names.
+  // The official API keys page: a DS Balance column before the actions, matched by key names.
   const page = await context.newPage();
   page.on('pageerror', (e) => errors.push(e.message));
   await page.goto('https://platform.deepseek.com/api_keys');
   const badgeOf = (name: string) => page.locator('tr', { hasText: name }).locator('dsb-key-badge button');
   await expect(badgeOf('demo-0')).toContainText(/剩余 ¥[\d,.]+/);
   await expectOnScreen(page, badgeOf('demo-0'));
-  // The name cell says more than the key name, so the redacted key in the next cell anchors the badge.
+  const headers = page.locator('thead th');
+  await expect(headers).toHaveText([
+    '名称',
+    'Tracking ID',
+    'Key',
+    '创建日期',
+    '最新使用日期',
+    'DS Balance 预算',
+    '',
+  ]);
+  await expect(page.locator('colgroup col')).toHaveCount(7);
+  for (const row of await page.locator('tbody tr').all()) {
+    await expect(row.locator('td')).toHaveCount(7);
+    await expect(row.locator('td').nth(5).locator('dsb-key-badge')).toHaveCount(1);
+  }
+  await expect(page.locator('tr', { hasText: 'demo-0' }).locator('td').nth(5)).toContainText('日常编程');
+  // The name cell says more than the key name, so the redacted key identifies the row.
   await expect(badgeOf('demo-1')).toContainText('剩余');
-  await expect(page.locator('tr', { hasText: 'demo-1' }).locator('dsb-key-badge')).toHaveCount(1);
   await expect(badgeOf('new-official-key')).toHaveText('未登记 · 点此登记');
   await expect(page.locator('p dsb-key-badge')).toHaveCount(0);
   expect(keyListAuth[0]).toBe(`Bearer ${PAGE_TOKEN}`);
@@ -154,6 +217,12 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   await expect(panel).toContainText('保存的那个可能已经过期');
   await expect(panel.locator('.keys li')).toHaveCount(3);
   await expect(panel.locator('.diag')).toHaveText('官网登录：已读取 · 官网 Key 列表：3 个 · 页面标注：3 处');
+  // The usage page is left alone: no badges in its key filter or chart legend.
+  const usage = await context.newPage();
+  await usage.goto('https://platform.deepseek.com/usage');
+  await usage.waitForTimeout(1500);
+  await expect(usage.locator('dsb-key-badge, [data-dsb]')).toHaveCount(0);
+  await usage.close();
   await panel.getByRole('button', { name: '用当前登录更新 Token' }).click();
   // The demo server never talks to DeepSeek, so it refuses; a real server verifies, saves and syncs.
   await expect(panel.locator('.notice.bad')).toContainText('演示模式不连接 DeepSeek');
@@ -171,13 +240,58 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   // Register the key DS Balance did not know yet.
   await badgeOf('new-official-key').click();
   const register = page.getByRole('dialog').filter({ hasText: '登记 Key · new-official-key' });
-  await register.getByLabel('显示名称').fill('新项目');
+  await register.getByLabel('显示名称（DS Balance）').fill('新项目');
   await register.getByLabel(/^预算/).fill('50');
   await register.getByRole('button', { name: '登记', exact: true }).click();
   await expect(register).toHaveCount(0);
   await expect(badgeOf('new-official-key')).toHaveText('剩余 ¥50.00');
   await page.mouse.move(0, 0);
   await page.screenshot({ path: '.data/screenshots/extension-official-page.png' });
+
+  // The official 「编辑」 opens our editor instead, which also renames the key on DeepSeek.
+  await panel.getByRole('button', { name: '收起' }).click();
+  const editOf = (name: string) =>
+    page.locator('tr', { hasText: name }).getByRole('button', { name: '官方编辑' });
+  await editOf('demo-0').click();
+  const takeover = page.getByRole('dialog').filter({ hasText: '管理 Key · 日常编程' });
+  await expect(takeover).toBeVisible();
+  await expect(page.locator('body')).not.toHaveAttribute('data-official-edit', /.*/);
+  await expect(takeover.getByLabel('API Key 名称（官网）')).toHaveValue('demo-0');
+  await takeover.getByLabel('API Key 名称（官网）').fill('demo-0-renamed');
+  await expect(takeover.getByLabel('显示名称（DS Balance）')).toHaveValue('日常编程');
+  await page.screenshot({ path: '.data/screenshots/extension-editor.png' });
+  await takeover.getByRole('button', { name: '保存', exact: true }).click();
+  // Saved, then the page reloads to show the new official name, and says what happened.
+  await expect(page.locator('#ds-balance-extension .toast')).toContainText(
+    '官网名称已改为「demo-0-renamed」',
+  );
+  expect(keyListAuth.edits.at(-1)).toEqual({
+    action: 'update',
+    name: 'demo-0-renamed',
+    redacted_key: 'sk-dem********0000',
+    created_at: 1767225600,
+    tracking_id: 't0',
+    authorization: `Bearer ${PAGE_TOKEN}`,
+  });
+  await expect(badgeOf('demo-0-renamed')).toContainText('剩余');
+  await page.getByRole('button', { name: /DS Balance/ }).click();
+  await expect(
+    page.getByRole('dialog', { name: 'DS Balance 助手' }).locator('.keys li', { hasText: '日常编程' }),
+  ).toContainText('官方：demo-0-renamed');
+  await page.getByRole('button', { name: '收起' }).click();
+  // A name DeepSeek refuses changes nothing in DS Balance.
+  await editOf('demo-0-renamed').click();
+  await takeover.getByLabel('API Key 名称（官网）').fill('x'.repeat(80));
+  await takeover.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(takeover.getByRole('alert')).toHaveText('API Key 名称太长，官网没有修改');
+  // Rename back (the other tests use the demo names), then the official dialog is one click away.
+  await takeover.getByLabel('API Key 名称（官网）').fill('demo-0');
+  await takeover.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(badgeOf('demo-0')).toContainText('剩余');
+  await editOf('demo-0').click();
+  await takeover.getByRole('button', { name: '使用官方编辑' }).click();
+  await expect(takeover).toHaveCount(0);
+  await expect(page.locator('body')).toHaveAttribute('data-official-edit', '1');
 
   // The admin sees what the extension did, attributed to it.
   await admin.goto(`${server}/admin/keys`);

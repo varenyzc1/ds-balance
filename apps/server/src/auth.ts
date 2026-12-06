@@ -82,6 +82,7 @@ const TOKEN_ROUTES: [string, RegExp][] = [
   ['GET', /^\/admin\/keys$/],
   ['POST', /^\/admin\/keys$/],
   ['PATCH', /^\/admin\/keys\/[^/]+$/],
+  ['POST', /^\/admin\/ext\/keys\/[^/]+\/official-name$/],
   ['GET', /^\/admin\/keys\/[^/]+\/budget-history$/],
 ];
 export const ACCESS_TOKEN_PREFIX = 'dsb_';

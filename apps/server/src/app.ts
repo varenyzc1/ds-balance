@@ -670,6 +670,29 @@ export function createApp() {
     };
     res.json(context);
   });
+  // The extension renamed the key on DeepSeek: follow the new name, keeping the ledger (same official key;
+  // the usage API reports its whole history under the current name).
+  api.post('/admin/ext/keys/:id/official-name', (req, res) => {
+    const key = getKey(req.params.id as string);
+    const { officialKeyName } = z
+      .object({ officialKeyName: z.string().trim().min(1).max(128) })
+      .parse(req.body);
+    if (isSyncing(key.account_id)) throw new AppError(409, '该账号正在同步，请稍后再试');
+    if (officialKeyName !== key.official_key_name) {
+      const clash = db
+        .prepare('SELECT name FROM api_keys WHERE account_id=? AND official_key_name=? AND id<>?')
+        .get(key.account_id, officialKeyName, key.id) as { name: string } | undefined;
+      if (clash)
+        throw new AppError(409, `同一账号下的「${clash.name}」已经使用官方名称「${officialKeyName}」`);
+      db.prepare('UPDATE api_keys SET official_key_name=? WHERE id=?').run(officialKeyName, key.id);
+      audit(
+        req.currentUser!.username,
+        'rename_official_key',
+        `${key.name}：官方名称 ${key.official_key_name} → ${officialKeyName}`,
+      );
+    }
+    res.json(publicKeys([getKey(key.id)])[0]);
+  });
   api.post('/admin/ext/accounts/:id/token', async (req, res) => {
     const account = getAccount(req.params.id as string);
     if (isSyncing(account.id)) throw new AppError(409, '该账号正在同步，请稍后再试');

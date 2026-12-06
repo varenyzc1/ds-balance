@@ -1310,6 +1310,48 @@ test('browser-extension tokens reach only the extension routes, without cookies 
   const version = await ext.get('/api/admin/ext/version').set(bearer);
   assert.ok([200, 404].includes(version.status), `unexpected ${version.status}`);
   if (version.status === 200) assert.match(version.body.build, /^[0-9a-f]{12}$/);
+  // Renaming on DeepSeek: the ledger follows the new official name and keeps its history.
+  const renamed = db
+    .prepare("SELECT id, official_key_name AS official FROM api_keys WHERE official_key_name='alice-main'")
+    .get() as { id: string; official: string };
+  const usageRows = () =>
+    (db.prepare('SELECT COUNT(*) AS n FROM usage_daily WHERE key_id=?').get(renamed.id) as { n: number }).n;
+  const before = usageRows();
+  const sibling = db
+    .prepare('SELECT official_key_name AS official FROM api_keys WHERE account_id=? AND id<>? LIMIT 1')
+    .get(main.id, renamed.id) as { official: string } | undefined;
+  if (sibling)
+    await ext
+      .post(`/api/admin/ext/keys/${renamed.id}/official-name`)
+      .set(bearer)
+      .send({ officialKeyName: sibling.official })
+      .expect(409);
+  await ext
+    .post(`/api/admin/ext/keys/${renamed.id}/official-name`)
+    .set(bearer)
+    .send({ officialKeyName: ' ' })
+    .expect(400);
+  const afterRename = (
+    await ext
+      .post(`/api/admin/ext/keys/${renamed.id}/official-name`)
+      .set(bearer)
+      .send({ officialKeyName: 'alice-renamed' })
+      .expect(200)
+  ).body;
+  assert.equal(afterRename.officialKeyName, 'alice-renamed');
+  assert.equal(usageRows(), before, 'the ledger is kept');
+  const renameAudit = db
+    .prepare(
+      "SELECT actor, detail FROM audit_logs WHERE action='rename_official_key' ORDER BY rowid DESC LIMIT 1",
+    )
+    .get() as { actor: string; detail: string };
+  assert.match(renameAudit.actor, /（插件）$/);
+  assert.match(renameAudit.detail, /alice-main → alice-renamed/);
+  await ext
+    .post(`/api/admin/ext/keys/${renamed.id}/official-name`)
+    .set(bearer)
+    .send({ officialKeyName: 'alice-main' })
+    .expect(200);
   // Several accounts and nothing recognised: the admin picks one; an unknown id stays unmatched.
   const picked = (
     await ext

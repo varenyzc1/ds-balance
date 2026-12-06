@@ -12,6 +12,7 @@ const base = `
   button.primary:hover:not(:disabled) { color: #fff; filter: brightness(1.08); }
   button.ghost { border: 0; background: none; font-size: 20px; line-height: 1; padding: 4px 8px; color: var(--muted); }
   button.link { border: 0; background: none; padding: 7px 4px; color: var(--primary); }
+  button.link.start { margin-right: auto; }
 `;
 const theme = `
   .dsb, .overlay {
@@ -60,6 +61,10 @@ export const panelCss = `${base}${theme}
     max-height: 140px; overflow: auto;
   }
   .launcher .pill { font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 999px; background: var(--primary); color: #fff; }
+  .toast {
+    order: 1; margin: 0; max-width: min(380px, calc(100vw - 40px)); padding: 12px 16px; border-radius: 12px;
+    background: var(--ok-soft); color: var(--ok); border: 1px solid var(--line); box-shadow: 0 8px 24px #0000001f;
+  }
   .diag { margin: 16px 0 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
   .stack { display: grid; gap: 4px; }
   .notice.ok { background: var(--ok-soft); color: var(--ok); }
@@ -112,4 +117,9 @@ export const badgeCss = `${base}
   .badge.low { background: #fdecec; border-color: #f5c6c6; color: #c53030; }
   .badge.none { background: #f3f4f6; color: #6b7280; }
   .badge.new { background: #fff6e5; border-color: #f2dcb0; color: #9a6114; }
+  .detail {
+    margin-top: 4px; font-family: -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+    font-size: 12px; line-height: 1.5; color: #6b7280;
+  }
+  @media (prefers-color-scheme: dark) { .detail { color: #9a9aa2; } }
 `;
