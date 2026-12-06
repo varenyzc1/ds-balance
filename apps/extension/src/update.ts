@@ -183,7 +183,7 @@ async function update(handle: DirectoryHandle): Promise<void> {
     status('已经是最新版本。', 'ok');
     return;
   }
-  status(`正在下载并校验构建 ${release.build}…`);
+  status(`正在下载并校验 v${release.version}…`);
   $('progress').hidden = false;
   $('progress').removeAttribute('value');
   const files = await download(release);
@@ -225,7 +225,7 @@ window.addEventListener('beforeunload', (event) => {
 
 async function init(): Promise<void> {
   installed = await installedBuild();
-  $('current').textContent = `当前构建 ${installed || '未知'}`;
+  $('current').textContent = `当前 v${chrome.runtime.getManifest().version}`;
   [folder, journal] = await Promise.all([
     saved.get<DirectoryHandle>('folder'),
     saved.get<Journal>('journal'),
@@ -233,7 +233,7 @@ async function init(): Promise<void> {
   render();
   release = (await (await api('/admin/ext/version')).json()) as ExtensionVersion;
   const fresh = release.build !== installed;
-  $('latest').textContent = fresh ? `最新构建 ${release.build}` : '已是最新';
+  $('latest').textContent = fresh ? `最新 v${release.version}` : '已是最新';
   render();
   if (journal) return status('上次更新没有完成，请先点「恢复原版本」。', 'bad');
   if (!supported)

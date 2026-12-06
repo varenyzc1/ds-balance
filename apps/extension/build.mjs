@@ -26,8 +26,6 @@ await build({
 });
 cpSync(path.join(here, 'static'), dist, { recursive: true });
 const manifest = JSON.parse(readFileSync(path.join(dist, 'manifest.json'), 'utf8'));
-manifest.version = JSON.parse(readFileSync(path.join(here, 'package.json'), 'utf8')).version;
-writeFileSync(path.join(dist, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
 
 /* Icons: a blue rounded square with a white ring, drawn here so the repo holds no binary files. */
 function png(size) {
@@ -111,6 +109,40 @@ function zip(files) {
   end.writeUInt32LE(offset, 16);
   return Buffer.concat([...locals, ...centrals, end]);
 }
+/*
+ * The version shown in chrome://extensions comes from release.json, which also records a hash of what the
+ * extension ships (manifest version left out). Changing the extension without raising the version fails
+ * the build in CI; `npm run release:extension` raises the patch version and records the new hash.
+ */
+const releaseFile = path.join(here, 'release.json');
+const release = JSON.parse(readFileSync(releaseFile, 'utf8'));
+const content = createHash('sha256');
+for (const name of readdirSync(dist).sort())
+  content
+    .update(name)
+    .update('\0')
+    .update(
+      name === 'manifest.json'
+        ? JSON.stringify({ ...manifest, version: '0' })
+        : readFileSync(path.join(dist, name)),
+    );
+const contentHash = content.digest('hex').slice(0, 16);
+if (process.env.DSB_EXTENSION_RELEASE) {
+  if (contentHash !== release.content) {
+    const [major, minor, patch] = release.version.split('.').map(Number);
+    release.version = `${major}.${minor}.${patch + 1}`;
+    release.content = contentHash;
+    writeFileSync(releaseFile, JSON.stringify(release, null, 2) + '\n');
+    console.log(`extension: version raised to ${release.version}`);
+  } else console.log(`extension: unchanged, version stays ${release.version}`);
+} else if (contentHash !== release.content) {
+  const message = `extension: the code changed but the version is still ${release.version}; run \`npm run release:extension\``;
+  if (process.env.CI) throw new Error(message);
+  console.warn(`\u001b[33mwarning: ${message}\u001b[0m`);
+}
+manifest.version = release.version;
+writeFileSync(path.join(dist, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n');
+
 /*
  * The build id is a hash of everything shipped, so any change gives a new id. The extension compares
  * its own build.json with what the server offers (/api/admin/ext/version) to suggest an update.

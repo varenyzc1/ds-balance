@@ -12,6 +12,7 @@ import { test as base, chromium, expect, type BrowserContext, type Page } from '
  */
 const server = process.env.E2E_URL || `http://127.0.0.1:${process.env.E2E_PORT || '3101'}`;
 const extensionPath = path.resolve('apps/extension/dist');
+const version = JSON.parse(readFileSync('apps/extension/release.json', 'utf8')).version as string;
 const test = base.extend<{ context: BrowserContext; extensionId: string }>({
   context: async ({}, use) => {
     const context = await chromium.launchPersistentContext('', {
@@ -258,7 +259,9 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   await expect(panel).toContainText('官方账号「DeepSeek 主账号」');
   await expect(panel).toContainText('保存的那个可能已经过期');
   await expect(panel.locator('.keys li')).toHaveCount(3);
-  await expect(panel.locator('.diag')).toHaveText('官网登录：已读取 · 官网 Key 列表：3 个 · 页面标注：3 处');
+  await expect(panel.locator('.diag')).toHaveText(
+    `官网登录：已读取 · 官网 Key 列表：3 个 · 页面标注：3 处 · 插件 v${version}`,
+  );
   // The usage page is left alone: no badges in its key filter or chart legend.
   const usage = await context.newPage();
   await usage.goto('https://platform.deepseek.com/usage');
@@ -494,7 +497,7 @@ test('the panel offers a one-click update when the server has a newer build', as
     const admin = await context.newPage();
     await adminLogin(admin);
     await connect(context, admin, extensionId, 'e2e 更新');
-    writeFileSync(offered, JSON.stringify({ version: '0.1.0', build: 'newnewnewnew' }) + '\n');
+    writeFileSync(offered, JSON.stringify({ version: '9.9.9', build: 'newnewnewnew' }) + '\n');
 
     const page = await context.newPage();
     await page.goto('https://platform.deepseek.com/api_keys');
@@ -504,6 +507,7 @@ test('the panel offers a one-click update when the server has a newer build', as
     await launcher.click();
     const panel = page.getByRole('dialog', { name: 'DS Balance 助手' });
     await expect(panel.locator('.update-box')).toContainText('在原文件夹里直接更新');
+    await expect(panel.locator('.update-box')).toContainText(/插件有新版本 v9\.9\.9（当前 v\d+\.\d+\.\d+）/);
     await expect(page.locator('dsb-key-badge')).toHaveCount(3);
     await page.mouse.move(0, 0);
     await page.screenshot({ path: '.data/screenshots/extension-update.png' });
@@ -517,7 +521,7 @@ test('the panel offers a one-click update when the server has a newer build', as
     expect(updater.url()).toMatch(
       new RegExp(`^chrome-extension://${extensionId}/update\\.html\\?install=1&tab=\\d+$`),
     );
-    await expect(updater.locator('#latest')).toHaveText('最新构建 newnewnewnew');
+    await expect(updater.locator('#latest')).toHaveText('最新 v9.9.9');
     await expect(updater.locator('#status')).toContainText('第一次使用');
     await expect(updater.getByRole('button', { name: '选择插件文件夹并更新' })).toBeEnabled();
     // A folder that is not the one Chrome loads (here: the page's private storage) is refused untouched.
@@ -533,7 +537,7 @@ test('the panel offers a one-click update when the server has a newer build', as
     // The options page offers the same, and the terminal command as a fallback.
     const options = await context.newPage();
     await options.goto(`chrome-extension://${extensionId}/options.html`);
-    await expect(options.locator('#update-status')).toContainText('服务端最新 newnewnewnew');
+    await expect(options.locator('#update-status')).toContainText('有新版本 v9.9.9');
     await expect(options.getByRole('button', { name: '立即更新' })).toBeVisible();
     await options.getByText('用终端命令更新').click();
     await options.getByLabel('插件所在文件夹').fill('~/ds-balance-extension');

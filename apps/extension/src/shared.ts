@@ -16,6 +16,8 @@ export type Message =
 /** The installed build and the one the server offers; latest is null when the server could not say. */
 export interface UpdateInfo {
   installed: string;
+  /** chrome://extensions shows this one. */
+  installedVersion: string;
   latest: string | null;
   version: string | null;
 }

@@ -325,7 +325,11 @@ function updateSection(): HTMLElement {
   return h(
     'section',
     { className: 'update-box' },
-    h('strong', {}, '插件有新版本'),
+    h(
+      'strong',
+      {},
+      `插件有新版本 v${state.update?.version ?? ''}（当前 v${chrome.runtime.getManifest().version}）`,
+    ),
     h(
       'p',
       { className: 'muted' },
@@ -478,6 +482,7 @@ function diagnostics(): HTMLElement {
       ? `官网 Key 列表：读取失败（${state.officialKeysError}）`
       : `官网 Key 列表：${state.officialKeys.length} 个`,
     state.settings?.inline ? `页面标注：${state.badgeCount} 处` : '页面标注：已关闭',
+    `插件 v${chrome.runtime.getManifest().version}`,
   ];
   return h('p', { className: 'diag' }, parts.join(' · '));
 }

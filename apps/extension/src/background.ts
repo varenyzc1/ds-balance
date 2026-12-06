@@ -25,7 +25,12 @@ async function updateInfo(): Promise<UpdateInfo> {
   const installed = await installedBuild();
   const reply = await handle({ type: 'api', method: 'GET', path: '/admin/ext/version' });
   const latest = reply.ok ? (reply.data as { build?: string; version?: string }) : null;
-  return { installed, latest: latest?.build ?? null, version: latest?.version ?? null };
+  return {
+    installed,
+    installedVersion: chrome.runtime.getManifest().version,
+    latest: latest?.build ?? null,
+    version: latest?.version ?? null,
+  };
 }
 
 async function handle(message: Message, tabId?: number): Promise<ApiReply> {

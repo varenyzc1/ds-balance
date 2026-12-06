@@ -81,10 +81,10 @@ async function showUpdate() {
   updateStatus.textContent = !settings
     ? '连接 DS Balance 后可以检查更新。'
     : !info?.latest
-      ? `当前构建 ${info?.installed || '未知'}，暂时无法从服务端获取最新版本。`
+      ? `当前版本 v${chrome.runtime.getManifest().version}，暂时无法从服务端获取最新版本。`
       : fresh
-        ? `有新版本：当前构建 ${info.installed || '未知'}，服务端最新 ${info.latest}。`
-        : `已是最新版本（构建 ${info.installed}）。`;
+        ? `有新版本 v${info.version}（当前 v${info.installedVersion}）。`
+        : `已是最新版本 v${info.installedVersion}。`;
   commandBox.hidden = !settings || !folder.trim();
   if (settings && folder.trim()) commandText.textContent = updateCommand(settings.serverUrl, folder);
 }
