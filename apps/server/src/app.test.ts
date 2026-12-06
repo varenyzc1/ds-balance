@@ -1352,6 +1352,46 @@ test('browser-extension tokens reach only the extension routes, without cookies 
     .set(bearer)
     .send({ officialKeyName: 'alice-main' })
     .expect(200);
+  // 「全部」 on the official usage page: the account's whole ledger, or one key's.
+  const sums = (where: string, ...params: string[]) =>
+    db
+      .prepare(
+        `SELECT MIN(date) AS first, COALESCE(SUM(requests),0) AS requests FROM usage_daily d JOIN api_keys k ON k.id=d.key_id WHERE ${where}`,
+      )
+      .get(...params) as { first: string; requests: number };
+  const whole = (await ext.post(`/api/admin/ext/accounts/${main.id}/usage`).set(bearer).send({}).expect(200))
+    .body;
+  const expected = sums('k.account_id=?', main.id);
+  assert.equal(whole.firstDate, expected.first);
+  // At most the last 366 days; older ledger days are flagged, not summed.
+  assert.equal(whole.usage.series.length <= 366, true);
+  assert.equal(whole.truncated, expected.first < whole.usage.from);
+  if (!whole.truncated) assert.equal(whole.usage.from, expected.first);
+  assert.equal(
+    whole.usage.totals.requests,
+    sums('k.account_id=? AND d.date>=?', main.id, whole.usage.from).requests,
+  );
+  const one = (
+    await ext
+      .post(`/api/admin/ext/accounts/${main.id}/usage`)
+      .set(bearer)
+      .send({ keyId: renamed.id })
+      .expect(200)
+  ).body;
+  assert.equal(one.usage.totals.requests, sums('k.id=? AND d.date>=?', renamed.id, one.usage.from).requests);
+  assert.deepEqual(
+    one.usage.byKey.map((k: { keyId: string }) => k.keyId),
+    [renamed.id],
+  );
+  const otherAccountKey = db.prepare('SELECT id FROM api_keys WHERE account_id<>? LIMIT 1').get(main.id) as
+    { id: string } | undefined;
+  if (otherAccountKey)
+    await ext
+      .post(`/api/admin/ext/accounts/${main.id}/usage`)
+      .set(bearer)
+      .send({ keyId: otherAccountKey.id })
+      .expect(404);
+  await ext.post('/api/admin/ext/accounts/no-such-account/usage').set(bearer).send({}).expect(404);
   // Several accounts and nothing recognised: the admin picks one; an unknown id stays unmatched.
   const picked = (
     await ext

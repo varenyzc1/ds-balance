@@ -78,6 +78,7 @@ const TOKEN_ROUTES: [string, RegExp][] = [
   ['POST', /^\/admin\/ext\/context$/],
   ['GET', /^\/admin\/ext\/version$/],
   ['POST', /^\/admin\/ext\/accounts\/[^/]+\/token$/],
+  ['POST', /^\/admin\/ext\/accounts\/[^/]+\/usage$/],
   ['POST', /^\/admin\/accounts\/[^/]+\/sync$/],
   ['GET', /^\/admin\/keys$/],
   ['POST', /^\/admin\/keys$/],

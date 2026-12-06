@@ -74,6 +74,7 @@ import type {
   BudgetChange,
   ExtensionContext,
   ExtensionTokenResult,
+  ExtensionUsage,
   ExtensionVersion,
   OfficialKey,
   OfficialKeyUsage,
@@ -692,6 +693,24 @@ export function createApp() {
       );
     }
     res.json(publicKeys([getKey(key.id)])[0]);
+  });
+  // 「全部」 on the official usage page (which stops at 31 days): the account's whole ledger, last 366 days at most.
+  api.post('/admin/ext/accounts/:id/usage', (req, res) => {
+    const account = getAccount(req.params.id as string);
+    const { keyId } = z.object({ keyId: z.string().max(64).optional() }).parse(req.body ?? {});
+    const rows = keyRows().filter((k) => k.account_id === account.id);
+    if (keyId && !rows.some((k) => k.id === keyId)) throw new AppError(404, 'API key 不存在');
+    const first = firstUsageDate(keyId ? [keyId] : rows.map((k) => k.id));
+    const today = dateInZone();
+    const earliest = addDays(today, -365);
+    const result: ExtensionUsage = first
+      ? {
+          firstDate: first,
+          truncated: first < earliest,
+          usage: usageForKeys(rows, first < earliest ? earliest : first, today, keyId),
+        }
+      : { firstDate: null, truncated: false, usage: null };
+    res.json(result);
   });
   api.post('/admin/ext/accounts/:id/token', async (req, res) => {
     const account = getAccount(req.params.id as string);

@@ -375,6 +375,14 @@ export interface ExtensionContext {
   keys: ApiKey[];
   owners: { id: string; displayName: string }[];
 }
+/** All-time usage of one account from the DS Balance ledger, for 「全部」 on the official usage page. */
+export interface ExtensionUsage {
+  /** First day the ledger has usage for this account (or the chosen key); null when there is none. */
+  firstDate: string | null;
+  /** The ledger goes back further than the 366 days in usage. */
+  truncated: boolean;
+  usage: UsageResponse | null;
+}
 export interface ExtensionTokenResult {
   account: Account;
   sync: SyncResult;

@@ -11,6 +11,7 @@ import type {
   BudgetChange,
   ExtensionContext,
   ExtensionTokenResult,
+  ExtensionUsage,
   SyncResult,
 } from '@ds-balance/shared';
 import {
@@ -489,6 +490,7 @@ function accountSection(): HTMLElement {
         },
         '立即同步',
       ),
+      h('button', { onClick: () => openAllUsage() }, '全部用量'),
       context.matchedBy === 'manual'
         ? h('button', { className: 'link', onClick: () => void pickAccount(null) }, '换一个账号')
         : null,
@@ -928,9 +930,10 @@ function officialTable(): HTMLTableElement | null {
   return null;
 }
 function placeBadges(): void {
+  placeAllRange();
   const enabled = state.settings?.inline && onKeyPages() && account();
   if (!enabled) {
-    document.querySelectorAll(`${BADGE}, [${OURS}]`).forEach((el) => el.remove());
+    document.querySelectorAll(`${BADGE}, [${OURS}]:not([${ALL_ITEM}])`).forEach((el) => el.remove());
     setBadgeCount(0);
     return;
   }
@@ -1099,6 +1102,252 @@ function badge(
   return el;
 }
 
+/* ---------- the official usage page: 「全部」 in its date menu, from the DS Balance ledger ---------- */
+const onUsagePage = () => /\/usage/i.test(location.pathname);
+const ALL_ITEM = 'data-dsb-all';
+const LAST_MONTH = ['上月', 'Last month'];
+const PRESETS = new Set([
+  ...['今天', '昨天', '近7天', '近30天', '本月', '上月'],
+  ...['Today', 'Yesterday', 'Last 7 days', 'Last 30 days', 'This month', 'Last month'],
+]);
+/**
+ * The official date menu lists 今天 … 上月 then 自定义, each a div with a label span and a check span. A copy
+ * of 「上月」 relabelled 「全部」 goes right after it, so it looks like theirs; it opens our all-time view.
+ */
+function placeAllRange(): void {
+  const existing = document.querySelectorAll(`[${ALL_ITEM}]`);
+  if (!state.settings || !onUsagePage() || !account()) {
+    existing.forEach((el) => el.remove());
+    return;
+  }
+  for (const span of document.querySelectorAll('span')) {
+    if (!LAST_MONTH.includes(normalize(span.textContent ?? ''))) continue;
+    const item = span.parentElement;
+    const list = item?.parentElement;
+    if (!item || !list || list.querySelector(`:scope > [${ALL_ITEM}]`)) continue;
+    const labels = [...list.children].map((c) => normalize(c.textContent ?? ''));
+    if (labels.filter((label) => PRESETS.has(label)).length < 4) continue;
+    const copy = item.cloneNode(true) as HTMLElement;
+    copy.setAttribute(OURS, '');
+    copy.setAttribute(ALL_ITEM, '');
+    copy.title = '官网最多查 31 天；「全部」显示 DS Balance 账本里的全部用量';
+    const [label, check] = [...copy.children];
+    if (label) label.textContent = '全部';
+    else copy.textContent = '全部';
+    check?.replaceChildren();
+    copy.addEventListener('click', (event) => {
+      event.stopPropagation();
+      closeOfficialMenu();
+      openAllUsage();
+    });
+    item.after(copy);
+  }
+}
+/** The menu closes on a click outside it; send one, and Escape for good measure. */
+function closeOfficialMenu(): void {
+  for (const type of ['pointerdown', 'mousedown', 'mouseup', 'click'])
+    document.body.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
+  document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+}
+const count = (value: number) => new Intl.NumberFormat('zh-CN').format(value);
+const shortCount = (value: number) =>
+  new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
+function openAllUsage(): void {
+  const a = account();
+  const context = state.context;
+  if (!a || !context) return;
+  const close = () => dialogLayer.replaceChildren();
+  const keys = [...context.keys].sort((x, y) => x.name.localeCompare(y.name, 'zh-CN'));
+  const select = h(
+    'select',
+    { 'aria-label': '选择 API Key', onChange: () => void load() },
+    h('option', { value: '' }, '全部 API Key'),
+    ...keys.map((k) => h('option', { value: k.id }, k.name)),
+  );
+  const content = h('div', { className: 'usage-all' });
+  async function load() {
+    content.replaceChildren(h('p', { className: 'muted' }, '正在读取…'));
+    try {
+      const result = await callApi<ExtensionUsage>(
+        'POST',
+        `/admin/ext/accounts/${a!.id}/usage`,
+        select.value ? { keyId: select.value } : {},
+      );
+      content.replaceChildren(...usageView(result, !select.value));
+    } catch (error) {
+      content.replaceChildren(h('p', { className: 'bad-text' }, (error as Error).message));
+    }
+  }
+  dialogLayer.replaceChildren(
+    h(
+      'div',
+      {
+        className: 'overlay',
+        onClick: (event: Event) => {
+          if (event.target === event.currentTarget) close();
+        },
+      },
+      h(
+        'div',
+        { className: 'dialog wide', role: 'dialog', 'aria-modal': 'true', 'aria-label': '全部用量' },
+        h(
+          'header',
+          {},
+          h('strong', {}, `全部用量 · ${a.name}`),
+          h('button', { type: 'button', className: 'ghost', 'aria-label': '关闭', onClick: close }, '×'),
+        ),
+        h(
+          'p',
+          { className: 'muted' },
+          '官网用量页最多查 31 天；这里是 DS Balance 同步保存的账本，从有记录的第一天算起。',
+        ),
+        select,
+        content,
+      ),
+    ),
+  );
+  void load();
+}
+function usageView(result: ExtensionUsage, allKeys: boolean): Node[] {
+  const usage = result.usage;
+  if (!usage || !result.firstDate)
+    return [h('p', { className: 'muted' }, '账本里还没有用量记录，同步之后会出现在这里。')];
+  const currency = usage.currency;
+  const cost = (value: number) => money(value, currency);
+  const days = usage.series.length;
+  const totalCost =
+    usage.byCurrency.length > 1
+      ? usage.byCurrency.map((c) => money(c.cost, c.currency)).join(' + ')
+      : cost(usage.totals.cost);
+  const t = usage.totals;
+  const nodes: Node[] = [
+    h(
+      'p',
+      { className: 'range' },
+      `${usage.from} 至 ${usage.to}，共 ${days} 天`,
+      result.truncated ? `（账本从 ${result.firstDate} 开始，这里只算最近 366 天）` : '',
+    ),
+    h(
+      'div',
+      { className: 'stats' },
+      h('div', { className: 'stat' }, h('small', {}, '消费'), h('b', {}, totalCost)),
+      h('div', { className: 'stat' }, h('small', {}, '请求数'), h('b', {}, count(t.requests))),
+      h(
+        'div',
+        { className: 'stat' },
+        h('small', {}, 'Tokens'),
+        h('b', { title: count(t.inputTokens + t.outputTokens) }, shortCount(t.inputTokens + t.outputTokens)),
+        h(
+          'small',
+          {},
+          `输入 ${shortCount(t.inputTokens)} · 输出 ${shortCount(t.outputTokens)} · 缓存命中 ${shortCount(t.cacheHitTokens)}`,
+        ),
+      ),
+    ),
+  ];
+  // Per month, newest first.
+  const months = new Map<string, { cost: number; requests: number }>();
+  for (const point of usage.series) {
+    const month = point.date.slice(0, 7);
+    const sum = months.get(month) ?? { cost: 0, requests: 0 };
+    sum.cost += point.cost;
+    sum.requests += point.requests;
+    months.set(month, sum);
+  }
+  const monthRows = [...months].reverse();
+  const top = Math.max(...monthRows.map(([, m]) => m.cost), 0);
+  nodes.push(
+    h('h4', {}, '按月'),
+    h(
+      'ul',
+      { className: 'bars' },
+      ...monthRows.map(([month, m]) =>
+        h(
+          'li',
+          {},
+          h('span', {}, month),
+          h(
+            'span',
+            { className: 'track' },
+            h('span', { className: 'bar', style: `width: ${top ? (m.cost / top) * 100 : 0}%` }),
+          ),
+          h('span', { className: 'num' }, cost(m.cost)),
+          h('small', { className: 'num' }, `${count(m.requests)} 次`),
+        ),
+      ),
+    ),
+  );
+  const table = (
+    title: string,
+    head: string,
+    rows: { name: string; cost: number; requests: number; tokens: number }[],
+  ) =>
+    rows.length
+      ? [
+          h('h4', {}, title),
+          h(
+            'table',
+            {},
+            h(
+              'thead',
+              {},
+              h(
+                'tr',
+                {},
+                h('th', {}, head),
+                h('th', { className: 'num' }, '消费'),
+                h('th', { className: 'num' }, '请求数'),
+                h('th', { className: 'num' }, 'Tokens'),
+              ),
+            ),
+            h(
+              'tbody',
+              {},
+              ...rows.map((r) =>
+                h(
+                  'tr',
+                  {},
+                  h('td', {}, r.name),
+                  h('td', { className: 'num' }, cost(r.cost)),
+                  h('td', { className: 'num' }, count(r.requests)),
+                  h('td', { className: 'num', title: count(r.tokens) }, shortCount(r.tokens)),
+                ),
+              ),
+            ),
+          ),
+        ]
+      : [];
+  if (allKeys)
+    nodes.push(
+      ...table(
+        '按 API Key',
+        'API Key',
+        usage.byKey
+          .filter((k) => k.cost > 0 || k.requests > 0)
+          .sort((x, y) => y.cost - x.cost)
+          .map((k) => ({
+            name: k.name,
+            cost: k.cost,
+            requests: k.requests,
+            tokens: k.inputTokens + k.outputTokens,
+          })),
+      ),
+    );
+  nodes.push(
+    ...table(
+      '按模型',
+      '模型',
+      (usage.models ?? []).map((m) => ({
+        name: m.model,
+        cost: m.cost,
+        requests: m.requests,
+        tokens: m.inputTokens + m.outputTokens,
+      })),
+    ),
+  );
+  return nodes;
+}
+
 /*
  * The official 「编辑」 (first icon button in the last column) opens our editor instead, which also renames
  * the key on DeepSeek. 「使用官方编辑」 in our editor lets one click through to theirs.
@@ -1154,7 +1403,9 @@ new MutationObserver((mutations) => {
         (n) => !(n instanceof Element && (n.localName === BADGE || n.hasAttribute(OURS))),
       ),
   );
-  if (external) scheduleBadges();
+  if (!external) return;
+  placeAllRange();
+  scheduleBadges();
 }).observe(document.body, { childList: true, subtree: true, characterData: true });
 chrome.storage.onChanged.addListener((_changes, area) => {
   if (area === 'local') void refresh();

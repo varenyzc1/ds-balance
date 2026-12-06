@@ -5,6 +5,7 @@ const ALLOWED = [
   /^\/admin\/ext\/context$/,
   /^\/admin\/ext\/version$/,
   /^\/admin\/ext\/accounts\/[\w-]+\/token$/,
+  /^\/admin\/ext\/accounts\/[\w-]+\/usage$/,
   /^\/admin\/accounts\/[\w-]+\/sync$/,
   /^\/admin\/keys$/,
   /^\/admin\/keys\/[\w-]+$/,
