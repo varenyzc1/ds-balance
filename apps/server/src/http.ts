@@ -30,7 +30,9 @@ export function serveSpa(app: express.Express, dist: string, prefix: '/' | `/${s
       index: false,
       redirect: false,
       setHeaders(res, file) {
-        if (file.endsWith('.html')) res.setHeader('Cache-Control', 'no-cache');
+        // Pages and the extension download must never be served stale after a deploy.
+        if (file.endsWith('.html') || file.includes(`${path.sep}downloads${path.sep}`))
+          res.setHeader('Cache-Control', 'no-cache');
       },
     }),
   );

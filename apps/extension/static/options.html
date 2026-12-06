@@ -50,6 +50,31 @@
         </div>
         <p id="status" role="status"></p>
       </form>
+      <section class="update" aria-labelledby="update-heading">
+        <h2 id="update-heading">更新插件</h2>
+        <p id="update-status" class="muted">正在检查…</p>
+        <label>
+          插件所在文件夹
+          <input
+            id="folder"
+            type="text"
+            placeholder="例如 ~/ds-balance-extension"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <small
+            >就是在 chrome://extensions「加载已解压的扩展程序」时选的那个文件夹（里面有
+            manifest.json）。填好后插件会生成一条更新命令，粘贴到终端运行即可。</small
+          >
+        </label>
+        <div id="update-command" hidden>
+          <pre><code id="command"></code></pre>
+          <div class="actions">
+            <button type="button" id="copy">复制更新命令</button>
+            <button type="button" id="reload" class="secondary">已运行命令，重新加载插件</button>
+          </div>
+        </div>
+      </section>
     </main>
     <script src="options.js"></script>
   </body>

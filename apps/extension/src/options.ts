@@ -1,5 +1,13 @@
 import type { ExtensionContext } from '@ds-balance/shared';
-import { callApi, insecure, readSettings, serverOrigin } from './shared';
+import {
+  callApi,
+  checkUpdate,
+  insecure,
+  readFolder,
+  readSettings,
+  serverOrigin,
+  updateCommand,
+} from './shared';
 
 const form = document.getElementById('form') as HTMLFormElement;
 const serverInput = document.getElementById('serverUrl') as HTMLInputElement;
@@ -57,3 +65,39 @@ document.getElementById('clear')!.addEventListener('click', async () => {
   tokenInput.value = '';
   show('已断开。官网上不再显示 DS Balance 信息。');
 });
+
+/* ---------- updates ---------- */
+const folderInput = document.getElementById('folder') as HTMLInputElement;
+const updateStatus = document.getElementById('update-status') as HTMLParagraphElement;
+const commandBox = document.getElementById('update-command') as HTMLDivElement;
+const commandText = document.getElementById('command') as HTMLElement;
+async function showUpdate() {
+  const settings = await readSettings();
+  const folder = await readFolder();
+  if (document.activeElement !== folderInput) folderInput.value = folder;
+  const info = settings ? await checkUpdate() : null;
+  const fresh = !!info?.latest && info.latest !== info.installed;
+  updateStatus.className = fresh ? 'new' : 'muted';
+  updateStatus.textContent = !settings
+    ? '连接 DS Balance 后可以检查更新。'
+    : !info?.latest
+      ? `当前构建 ${info?.installed || '未知'}，暂时无法从服务端获取最新版本。`
+      : fresh
+        ? `有新版本：当前构建 ${info.installed || '未知'}，服务端最新 ${info.latest}。`
+        : `已是最新版本（构建 ${info.installed}）。`;
+  commandBox.hidden = !settings || !folder.trim();
+  if (settings && folder.trim()) commandText.textContent = updateCommand(settings.serverUrl, folder);
+}
+folderInput.addEventListener('change', async () => {
+  await chrome.storage.local.set({ folder: folderInput.value.trim() });
+});
+document.getElementById('copy')!.addEventListener('click', async (event) => {
+  const button = event.currentTarget as HTMLButtonElement;
+  await navigator.clipboard.writeText(commandText.textContent ?? '');
+  button.textContent = '已复制，粘贴到终端运行';
+});
+document.getElementById('reload')!.addEventListener('click', () => {
+  void chrome.runtime.sendMessage({ type: 'reload' });
+});
+chrome.storage.onChanged.addListener(() => void showUpdate());
+void showUpdate();

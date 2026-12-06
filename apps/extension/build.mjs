@@ -4,6 +4,7 @@ import { build } from 'esbuild';
 import { cpSync, mkdirSync, rmSync, readdirSync, readFileSync, writeFileSync, existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { createHash } from 'node:crypto';
 import { crc32, deflateRawSync, deflateSync } from 'node:zlib';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -108,6 +109,19 @@ function zip(files) {
   end.writeUInt32LE(offset, 16);
   return Buffer.concat([...locals, ...centrals, end]);
 }
+/*
+ * The build id is a hash of everything shipped, so any change gives a new id. The extension compares
+ * its own build.json with what the server offers (/api/admin/ext/version) to suggest an update.
+ */
+const hash = createHash('sha256');
+for (const name of readdirSync(dist).sort())
+  hash
+    .update(name)
+    .update('\0')
+    .update(readFileSync(path.join(dist, name)));
+const info = JSON.stringify({ version: manifest.version, build: hash.digest('hex').slice(0, 12) }) + '\n';
+writeFileSync(path.join(dist, 'build.json'), info);
+
 const files = readdirSync(dist)
   .sort()
   .map((name) => [`ds-balance-extension/${name}`, readFileSync(path.join(dist, name))]);
@@ -116,5 +130,8 @@ const webDist = path.join(here, '../web/dist');
 if (existsSync(webDist)) {
   mkdirSync(path.join(webDist, 'downloads'), { recursive: true });
   writeFileSync(path.join(webDist, 'downloads', 'ds-balance-extension.zip'), archive);
+  writeFileSync(path.join(webDist, 'downloads', 'ds-balance-extension.json'), info);
 }
-console.log(`extension: ${files.length} files, zip ${(archive.length / 1024).toFixed(1)} KiB`);
+console.log(
+  `extension: ${files.length} files, zip ${(archive.length / 1024).toFixed(1)} KiB, build ${JSON.parse(info).build}`,
+);

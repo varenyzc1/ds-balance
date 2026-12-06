@@ -5,6 +5,8 @@ import { z } from 'zod';
 import { errorHandler, serveSpa, useSecurityHeaders } from './http.js';
 import { portalRouter } from './portal.js';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import { db, audit, transaction, getSetting, setSetting, type UserRow, type AccountRow } from './db.js';
 import { config } from './config.js';
 import {
@@ -72,6 +74,7 @@ import type {
   BudgetChange,
   ExtensionContext,
   ExtensionTokenResult,
+  ExtensionVersion,
   OfficialKey,
   OfficialKeyUsage,
   OfficialUsageResponse,
@@ -590,6 +593,17 @@ export function createApp() {
     audit(req.currentUser!.username, 'revoke_access_token', row.name);
     res.json({ ok: true });
   });
+  // The extension asks which build is current, to offer an update; read per request so a deploy shows at once.
+  api.get('/admin/ext/version', (_req, res) => {
+    try {
+      const info = JSON.parse(
+        readFileSync(path.join(config.webDist, 'downloads', 'ds-balance-extension.json'), 'utf8'),
+      ) as ExtensionVersion;
+      res.json({ version: String(info.version), build: String(info.build) } satisfies ExtensionVersion);
+    } catch {
+      throw new AppError(404, '服务端没有可下载的插件，请检查构建');
+    }
+  });
   api.post('/admin/ext/context', (req, res) => {
     const input = z
       .object({
@@ -598,6 +612,7 @@ export function createApp() {
           .regex(/^[0-9a-f]{64}$/)
           .optional(),
         officialKeyNames: z.array(z.string().max(256)).max(500).optional(),
+        accountId: z.string().max(64).optional(),
       })
       .parse(req.body ?? {});
     const accounts = db
@@ -631,6 +646,14 @@ export function createApp() {
         matched = scores[0]!.account;
         matchedBy = 'keys';
       }
+    }
+    if (!matched && input.accountId) {
+      matched = accounts.find((account) => account.id === input.accountId);
+      if (matched) matchedBy = 'manual';
+    }
+    if (!matched && accounts.length === 1) {
+      matched = accounts[0];
+      matchedBy = 'only';
     }
     const context: ExtensionContext = {
       user: { displayName: req.currentUser!.display_name },

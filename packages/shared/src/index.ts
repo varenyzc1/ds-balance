@@ -349,17 +349,29 @@ export interface AccessTokenCreated extends AccessToken {
  * What the extension needs on platform.deepseek.com: which DS Balance account the signed-in official
  * account is (by the SHA-256 of its login token, else by its API key names) and that account's keys.
  */
+/** The extension build this server offers for download (written by the extension build). */
+export interface ExtensionVersion {
+  version: string;
+  /** Content hash of the build: changes whenever any file of the extension changes. */
+  build: string;
+}
 export interface ExtensionContextInput {
   /** SHA-256 hex of the page's userToken; the token itself is only sent when saving it. */
   tokenHash?: string;
   officialKeyNames?: string[];
+  /** The account the admin picked for this login when it could not be recognised. */
+  accountId?: string;
 }
 export interface ExtensionContext {
   user: { displayName: string };
   accounts: Account[];
   matchedAccountId: string | null;
   /** token: the page's login is the one DS Balance has; keys: matched by key names, token differs. */
-  matchedBy: 'token' | 'keys' | null;
+  /**
+   * token: the saved login is this page's login; keys: shares official key names with it;
+   * manual: picked by the admin in the extension; only: the one account DS Balance has.
+   */
+  matchedBy: 'token' | 'keys' | 'manual' | 'only' | null;
   keys: ApiKey[];
   owners: { id: string; displayName: string }[];
 }

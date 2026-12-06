@@ -1306,6 +1306,34 @@ test('browser-extension tokens reach only the extension routes, without cookies 
   ).body;
   assert.equal(none.matchedAccountId, null);
   assert.deepEqual(none.keys, []);
+  // The update check is open to the token (404 only when this checkout has no extension build).
+  const version = await ext.get('/api/admin/ext/version').set(bearer);
+  assert.ok([200, 404].includes(version.status), `unexpected ${version.status}`);
+  if (version.status === 200) assert.match(version.body.build, /^[0-9a-f]{12}$/);
+  // Several accounts and nothing recognised: the admin picks one; an unknown id stays unmatched.
+  const picked = (
+    await ext
+      .post('/api/admin/ext/context')
+      .set(bearer)
+      .send({ tokenHash: 'e'.repeat(64), accountId: main.id })
+      .expect(200)
+  ).body;
+  assert.equal(picked.matchedAccountId, main.id);
+  assert.equal(picked.matchedBy, 'manual');
+  assert.ok(picked.keys.length > 0);
+  const bogus = (
+    await ext.post('/api/admin/ext/context').set(bearer).send({ accountId: 'no-such-account' }).expect(200)
+  ).body;
+  assert.equal(bogus.matchedAccountId, null);
+  // The token and key-name matches still win over a stale pick.
+  const stalePick = (
+    await ext
+      .post('/api/admin/ext/context')
+      .set(bearer)
+      .send({ tokenHash: fingerprint(decrypt(main.user_token)), accountId: 'acct-forecast' })
+      .expect(200)
+  ).body;
+  assert.equal(stalePick.matchedBy, 'token');
 
   // Saving the page's login: verified against DeepSeek, refused for an unrelated account, then synced.
   const forecastAccount = db.prepare("SELECT id FROM accounts WHERE id='acct-forecast'").get() as {

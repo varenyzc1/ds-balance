@@ -1,4 +1,8 @@
+import { execFileSync } from 'node:child_process';
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { updateCommand } from '../apps/extension/src/shared';
 import { test as base, chromium, expect, type BrowserContext, type Page } from '@playwright/test';
 
 /**
@@ -28,19 +32,21 @@ const test = base.extend<{ context: BrowserContext; extensionId: string }>({
 const PAGE_TOKEN = 'page-login-token-not-real';
 const officialPage = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>API keys</title></head>
 <body><script>localStorage.setItem('userToken', JSON.stringify({ value: '${PAGE_TOKEN}' }));</script>
+<style>.clip{width:90px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}td{padding:8px 12px}</style>
 <h1>API keys</h1>
 <table><tbody>
-<tr><td class="name">demo-0</td><td>sk-dem****0000</td></tr>
-<tr><td class="name">demo-1</td><td>sk-dem****0001</td></tr>
-<tr><td class="name">new-official-key</td><td>sk-new****9999</td></tr>
+<tr><td class="name"><div class="clip">demo-0</div></td><td>sk-dem****0000</td></tr>
+<tr><td class="name"><div class="clip">demo-1（默认）</div></td><td><span>sk-dem****0001</span></td></tr>
+<tr><td class="name"><div class="clip">new-official-key</div></td><td>sk-new****9999</td></tr>
 </tbody></table><p>说明：demo-0 不应在这句话里被标注</p></body></html>`;
 
-async function fakeOfficialSite(context: BrowserContext) {
+async function fakeOfficialSite(context: BrowserContext, { keyListFails = false } = {}) {
   const keyListAuth: string[] = [];
   await context.route('https://platform.deepseek.com/**', async (route) => {
     const url = new URL(route.request().url());
     if (url.pathname === '/api/v0/users/get_api_keys') {
       keyListAuth.push(route.request().headers()['authorization'] ?? '');
+      if (keyListFails) return route.fulfill({ status: 500, body: 'busy' });
       return route.fulfill({
         json: {
           code: 0,
@@ -67,6 +73,31 @@ async function adminLogin(page: Page) {
   await page.getByLabel('密码', { exact: true }).fill('DemoAdmin2026!');
   await page.getByRole('button', { name: '登录', exact: true }).click();
   await expect(page.getByRole('heading', { level: 1, name: '用量信息' })).toBeVisible();
+}
+/** Creates an access token in the admin settings and connects the extension with it. */
+async function connect(context: BrowserContext, admin: Page, extensionId: string, label: string) {
+  await admin.goto(`${server}/admin/settings`);
+  await admin.getByLabel('令牌名称').fill(label);
+  await admin.getByRole('button', { name: '生成访问令牌' }).click();
+  const token = await admin.getByLabel('新的访问令牌').inputValue();
+  await admin.getByRole('button', { name: '我已保存' }).click();
+  const options = await context.newPage();
+  await options.goto(`chrome-extension://${extensionId}/options.html`);
+  await options.getByLabel('DS Balance 服务地址').fill(server);
+  await options.getByLabel('插件访问令牌').fill(token);
+  await options.getByRole('button', { name: '保存并测试连接' }).click();
+  await expect(options.locator('#status')).toContainText('已连接');
+  await options.close();
+  return token;
+}
+/** The badge must really be on screen: not cut off by the page's overflow-hidden name column. */
+async function expectOnScreen(page: Page, badge: ReturnType<Page['locator']>) {
+  const box = (await badge.boundingBox())!;
+  const hit = await page.evaluate(
+    ([x, y]) => document.elementFromPoint(x!, y!)?.localName ?? '',
+    [box.x + box.width - 4, box.y + box.height / 2],
+  );
+  expect(hit).toBe('dsb-key-badge');
 }
 
 test('the extension shows and edits budgets on the official API keys page', async ({
@@ -106,10 +137,12 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   const page = await context.newPage();
   page.on('pageerror', (e) => errors.push(e.message));
   await page.goto('https://platform.deepseek.com/api_keys');
-  const badgeOf = (name: string) =>
-    page.locator('td.name', { hasText: name }).locator('dsb-key-badge button');
+  const badgeOf = (name: string) => page.locator('tr', { hasText: name }).locator('dsb-key-badge button');
   await expect(badgeOf('demo-0')).toContainText(/剩余 ¥[\d,.]+/);
+  await expectOnScreen(page, badgeOf('demo-0'));
+  // The name cell says more than the key name, so the redacted key in the next cell anchors the badge.
   await expect(badgeOf('demo-1')).toContainText('剩余');
+  await expect(page.locator('tr', { hasText: 'demo-1' }).locator('dsb-key-badge')).toHaveCount(1);
   await expect(badgeOf('new-official-key')).toHaveText('未登记 · 点此登记');
   await expect(page.locator('p dsb-key-badge')).toHaveCount(0);
   expect(keyListAuth[0]).toBe(`Bearer ${PAGE_TOKEN}`);
@@ -120,6 +153,7 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   await expect(panel).toContainText('官方账号「DeepSeek 主账号」');
   await expect(panel).toContainText('保存的那个可能已经过期');
   await expect(panel.locator('.keys li')).toHaveCount(3);
+  await expect(panel.locator('.diag')).toHaveText('官网登录：已读取 · 官网 Key 列表：3 个 · 页面标注：3 处');
   await panel.getByRole('button', { name: '用当前登录更新 Token' }).click();
   // The demo server never talks to DeepSeek, so it refuses; a real server verifies, saves and syncs.
   await expect(panel.locator('.notice.bad')).toContainText('演示模式不连接 DeepSeek');
@@ -165,4 +199,124 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   await expect(page.getByRole('dialog', { name: 'DS Balance 助手' })).toContainText('访问令牌无效或已撤销');
   await expect(page.locator('dsb-key-badge')).toHaveCount(0);
   expect(errors).toEqual([]);
+});
+
+test('when the login cannot be recognised, the admin picks the account and badges still appear', async ({
+  context,
+  extensionId,
+}) => {
+  const errors: string[] = [];
+  // The official key list fails, and the page's login is not the one DS Balance saved.
+  await fakeOfficialSite(context, { keyListFails: true });
+  const admin = await context.newPage();
+  await adminLogin(admin);
+  await connect(context, admin, extensionId, 'e2e 手动选择');
+
+  const page = await context.newPage();
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.goto('https://platform.deepseek.com/api_keys');
+  await page.getByRole('button', { name: /DS Balance/ }).click();
+  const panel = page.getByRole('dialog', { name: 'DS Balance 助手' });
+  await expect(panel).toContainText('没能自动认出');
+  await expect(panel.locator('.diag')).toContainText('官网 Key 列表：读取失败（HTTP 500）');
+  await expect(page.locator('dsb-key-badge')).toHaveCount(0);
+
+  await panel.getByLabel('选择 DS Balance 账号').selectOption({ label: 'DeepSeek 主账号' });
+  await panel.getByRole('button', { name: '按这个账号显示' }).click();
+  await expect(panel).toContainText('这是你手动选择的账号');
+  await expect(panel.locator('.keys li').filter({ hasText: '日常编程' })).toHaveCount(1);
+  // Names DS Balance knows are found on the page even without the official list.
+  const badge = page.locator('tr', { hasText: 'demo-0' }).locator('dsb-key-badge button');
+  await expect(badge).toContainText('剩余');
+  await badge.click();
+  await expect(page.getByRole('dialog').filter({ hasText: '管理 Key · 日常编程' })).toBeVisible();
+  await page.getByRole('button', { name: '取消' }).click();
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: '.data/screenshots/extension-manual-pick.png' });
+
+  // The choice is remembered across reloads, and can be undone.
+  await page.reload();
+  await page.getByRole('button', { name: /DS Balance/ }).click();
+  await expect(panel).toContainText('这是你手动选择的账号');
+  await panel.getByRole('button', { name: '换一个账号' }).click();
+  await expect(panel).toContainText('没能自动认出');
+  await expect(page.locator('dsb-key-badge')).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
+
+test('the update command copies the server build over the unpacked folder, and only there', async () => {
+  test.skip(process.platform === 'win32', 'the shell command is for macOS and Linux');
+  const base = mkdtempSync(path.join(os.tmpdir(), 'dsb-update-'));
+  try {
+    // A folder name with a space and a quote proves the command quotes paths safely.
+    const folder = path.join(base, "my ext's folder");
+    cpSync(extensionPath, folder, { recursive: true });
+    writeFileSync(path.join(folder, 'build.json'), '{"version":"0.0.1","build":"oldoldoldold"}');
+    writeFileSync(path.join(folder, 'content.js'), '/* old */');
+    const run = (dir: string) =>
+      execFileSync('bash', ['-c', updateCommand(server, dir, false)], { encoding: 'utf8' });
+    expect(run(folder)).toContain('已更新');
+    const latest = readFileSync('apps/web/dist/downloads/ds-balance-extension.json', 'utf8');
+    expect(readFileSync(path.join(folder, 'build.json'), 'utf8')).toBe(latest);
+    expect(readFileSync(path.join(folder, 'content.js'), 'utf8')).toBe(
+      readFileSync(path.join(extensionPath, 'content.js'), 'utf8'),
+    );
+    // A folder that does not hold the extension is left alone.
+    const elsewhere = path.join(base, 'not-the-extension');
+    cpSync(path.join(extensionPath, 'icon-16.png'), path.join(elsewhere, 'icon-16.png'));
+    expect(run(elsewhere)).toContain('找不到 manifest.json');
+    expect(() => readFileSync(path.join(elsewhere, 'content.js'))).toThrow();
+  } finally {
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test('the panel offers an update when the server has a newer build, and reloads the extension', async ({
+  context,
+  extensionId,
+}) => {
+  const offered = 'apps/web/dist/downloads/ds-balance-extension.json';
+  const original = readFileSync(offered, 'utf8');
+  try {
+    await fakeOfficialSite(context);
+    const admin = await context.newPage();
+    await adminLogin(admin);
+    await connect(context, admin, extensionId, 'e2e 更新');
+    writeFileSync(offered, JSON.stringify({ version: '0.1.0', build: 'newnewnewnew' }) + '\n');
+
+    const page = await context.newPage();
+    await page.goto('https://platform.deepseek.com/api_keys');
+    const launcher = page.getByRole('button', { name: /DS Balance/ });
+    await expect(launcher).toContainText('有更新');
+    await expect(page.locator('dsb-key-badge')).toHaveCount(3);
+    await launcher.click();
+    const panel = page.getByRole('dialog', { name: 'DS Balance 助手' });
+    await expect(panel.locator('.update-box')).toContainText('先在插件设置里填写插件所在的文件夹');
+
+    // The options page tells the same and takes the folder.
+    const options = await context.newPage();
+    await options.goto(`chrome-extension://${extensionId}/options.html`);
+    await expect(options.locator('#update-status')).toContainText('服务端最新 newnewnewnew');
+    await options.getByLabel('插件所在文件夹').fill('~/ds-balance-extension');
+    await options.getByLabel('插件所在文件夹').press('Tab');
+    await expect(options.locator('#command')).toContainText('"$HOME"/\'ds-balance-extension\'');
+    await options.close();
+
+    await expect(panel.locator('.update-box pre')).toContainText('/admin/downloads/ds-balance-extension.zip');
+    await expect(panel.getByRole('button', { name: '复制更新命令' })).toBeVisible();
+    await expect(page.locator('dsb-key-badge')).toHaveCount(3);
+    await page.mouse.move(0, 0);
+    await page.screenshot({ path: '.data/screenshots/extension-update.png' });
+
+    // 「重新加载插件」 reloads the extension and the page. An extension loaded with --load-extension
+    // (as here) stays disabled after chrome.runtime.reload(), unlike one added with 「加载已解压的扩展程序」,
+    // so this only checks that the extension was asked to reload and the page came back.
+    const worker = context.serviceWorkers()[0]!;
+    const reloaded = page.waitForEvent('load');
+    await panel.getByRole('button', { name: '重新加载插件' }).click();
+    await reloaded;
+    await expect.poll(() => context.serviceWorkers().includes(worker)).toBe(false);
+  } finally {
+    writeFileSync(offered, original);
+  }
 });

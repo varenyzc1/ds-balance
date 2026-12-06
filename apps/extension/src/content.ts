@@ -13,7 +13,17 @@ import type {
   ExtensionTokenResult,
   SyncResult,
 } from '@ds-balance/shared';
-import { ApiFailure, callApi, insecure, readSettings, type Settings } from './shared';
+import {
+  ApiFailure,
+  callApi,
+  checkUpdate,
+  insecure,
+  readFolder,
+  readSettings,
+  updateCommand,
+  type Settings,
+  type UpdateInfo,
+} from './shared';
 import { panelCss, badgeCss } from './styles';
 
 interface OfficialKeyLite {
@@ -25,6 +35,13 @@ const state: {
   pageToken: string;
   tokenHash: string;
   officialKeys: OfficialKeyLite[];
+  /** Why the official key list could not be read ('' when it was). */
+  officialKeysError: string;
+  /** Places on the page that carry a badge, shown in the panel to tell what the extension found. */
+  badgeCount: number;
+  /** Installed vs. offered build, and where the admin unpacked the extension (for the update command). */
+  update: UpdateInfo | null;
+  folder: string;
   context: ExtensionContext | null;
   error: string;
   loading: boolean;
@@ -35,6 +52,10 @@ const state: {
   pageToken: '',
   tokenHash: '',
   officialKeys: [],
+  officialKeysError: '',
+  badgeCount: 0,
+  update: null,
+  folder: '',
   context: null,
   error: '',
   loading: false,
@@ -106,18 +127,19 @@ async function sha256(text: string): Promise<string> {
   return [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 /** The official key list, read with the page's own login exactly like its API keys page does. */
-async function readOfficialKeys(token: string): Promise<OfficialKeyLite[]> {
+async function readOfficialKeys(token: string): Promise<{ keys: OfficialKeyLite[]; error: string }> {
   try {
     const response = await fetch('/api/v0/users/get_api_keys', {
       headers: { authorization: `Bearer ${token}`, 'x-client-platform': 'web' },
       credentials: 'same-origin',
     });
+    if (!response.ok) return { keys: [], error: `HTTP ${response.status}` };
     const body = (await response.json()) as {
       data?: { biz_data?: { api_keys?: Record<string, unknown>[] } };
     };
     const list = body.data?.biz_data?.api_keys;
-    if (!Array.isArray(list)) return [];
-    return list.flatMap((key) => {
+    if (!Array.isArray(list)) return { keys: [], error: '返回格式无法识别' };
+    const keys = list.flatMap((key) => {
       const tracking = typeof key.tracking_id === 'string' ? key.tracking_id : '';
       const name =
         typeof key.name === 'string' && key.name.trim()
@@ -129,9 +151,21 @@ async function readOfficialKeys(token: string): Promise<OfficialKeyLite[]> {
       const masked = typeof key.sensitive_id === 'string' ? key.sensitive_id : '';
       return [{ name, maskedKey: masked.length > 10 ? `${masked.slice(0, 6)}****${masked.slice(-4)}` : '' }];
     });
-  } catch {
-    return [];
+    return { keys, error: '' };
+  } catch (error) {
+    return { keys: [], error: (error as Error).message || '请求失败' };
   }
+}
+/** Accounts the admin picked by hand, per official login (by token fingerprint). */
+async function readPicks(): Promise<Record<string, string>> {
+  const saved = await chrome.storage.local.get(['picks']);
+  return saved.picks && typeof saved.picks === 'object' ? (saved.picks as Record<string, string>) : {};
+}
+async function pickAccount(accountId: string | null): Promise<void> {
+  const picks = await readPicks();
+  if (accountId) picks[state.tokenHash || 'no-login'] = accountId;
+  else delete picks[state.tokenHash || 'no-login'];
+  await chrome.storage.local.set({ picks }); // storage.onChanged refreshes
 }
 
 /* ---------- data ---------- */
@@ -148,11 +182,18 @@ async function refresh(): Promise<void> {
   try {
     state.pageToken = readPageToken();
     state.tokenHash = state.pageToken ? await sha256(state.pageToken) : '';
-    state.officialKeys = state.pageToken ? await readOfficialKeys(state.pageToken) : [];
+    const official = state.pageToken
+      ? await readOfficialKeys(state.pageToken)
+      : { keys: [], error: '没有读到官网登录' };
+    state.officialKeys = official.keys;
+    state.officialKeysError = official.error;
+    const picked = (await readPicks())[state.tokenHash || 'no-login'];
     state.context = await callApi<ExtensionContext>('POST', '/admin/ext/context', {
       ...(state.tokenHash ? { tokenHash: state.tokenHash } : {}),
       officialKeyNames: state.officialKeys.map((k) => k.name),
+      ...(picked ? { accountId: picked } : {}),
     });
+    [state.update, state.folder] = await Promise.all([checkUpdate(), readFolder()]);
   } catch (error) {
     state.error = (error as Error).message;
   } finally {
@@ -217,6 +258,67 @@ function launcher(): HTMLElement {
     h('span', { className: 'dot' }),
     'DS Balance',
     a ? h('small', {}, a.name) : null,
+    updateAvailable() ? h('span', { className: 'pill' }, '有更新') : null,
+  );
+}
+const updateAvailable = () =>
+  !!state.update?.latest && !!state.update.installed && state.update.latest !== state.update.installed;
+/** Shown at the top of the panel when the server offers a newer build. */
+function updateSection(): HTMLElement {
+  const folder = state.folder.trim();
+  const command = folder ? updateCommand(state.settings!.serverUrl, folder) : '';
+  return h(
+    'section',
+    { className: 'update-box' },
+    h('strong', {}, '插件有新版本'),
+    h(
+      'p',
+      { className: 'muted' },
+      folder
+        ? '复制下面的命令，粘贴到终端运行，然后点“重新加载插件”。'
+        : '先在插件设置里填写插件所在的文件夹，就能生成一键更新命令。',
+    ),
+    command ? h('pre', {}, command) : null,
+    h(
+      'div',
+      { className: 'row' },
+      command
+        ? h(
+            'button',
+            {
+              className: 'primary',
+              onClick: async (e: Event) => {
+                const button = e.currentTarget as HTMLButtonElement;
+                try {
+                  await navigator.clipboard.writeText(command);
+                  button.textContent = '已复制，粘贴到终端运行';
+                } catch {
+                  button.textContent = '复制失败，请手动选中命令';
+                }
+              },
+            },
+            '复制更新命令',
+          )
+        : h(
+            'button',
+            {
+              className: 'primary',
+              onClick: () => void chrome.runtime.sendMessage({ type: 'open-options' }),
+            },
+            '打开插件设置',
+          ),
+      h(
+        'button',
+        {
+          onClick: () => {
+            void chrome.runtime.sendMessage({ type: 'reload' }).catch(() => {});
+            // The restarted extension reloads this tab itself; this is the fallback if it does not.
+            window.setTimeout(() => location.reload(), 3000);
+          },
+        },
+        '重新加载插件',
+      ),
+    ),
   );
 }
 
@@ -241,26 +343,46 @@ function accountSection(): HTMLElement {
       h(
         'p',
         { className: 'warn-box' },
-        '这个官方账号还没有对应的 DS Balance 账号（或者账号的 Key 都还没登记）。',
+        context.accounts.length
+          ? '没能自动认出官网当前登录的是 DS Balance 里的哪个账号。请选择对应的账号，插件会记住这个选择。'
+          : 'DS Balance 里还没有官方账号，请先在管理端「官方账号」接入。',
       ),
       context.accounts.length
         ? h(
             'div',
-            { className: 'row' },
+            { className: 'stack' },
             select,
             h(
-              'button',
-              {
-                onClick: (e: Event) =>
-                  void act('保存中…', () => saveToken(select.value), e.currentTarget as HTMLButtonElement),
-              },
-              '把当前登录保存到该账号',
+              'div',
+              { className: 'row' },
+              h(
+                'button',
+                {
+                  className: 'primary',
+                  onClick: () => void pickAccount(select.value),
+                },
+                '按这个账号显示',
+              ),
+              h(
+                'button',
+                {
+                  onClick: (e: Event) =>
+                    void act('保存中…', () => saveToken(select.value), e.currentTarget as HTMLButtonElement),
+                },
+                '把当前登录保存到该账号',
+              ),
             ),
           )
-        : h('p', { className: 'muted' }, '请先在管理端「官方账号」接入。'),
+        : null,
     );
   }
-  const stale = context.matchedBy === 'keys';
+  const stale = context.matchedBy !== 'token';
+  const staleText =
+    context.matchedBy === 'keys'
+      ? '官网当前登录的 Token 和 DS Balance 保存的不一样，保存的那个可能已经过期。'
+      : context.matchedBy === 'manual'
+        ? '这是你手动选择的账号。官网当前登录的 Token 和 DS Balance 保存的不一样。'
+        : '没能确认官网当前登录的就是这个账号（DS Balance 里只有这一个账号，先按它显示）。';
   return h(
     'section',
     {},
@@ -280,13 +402,7 @@ function accountSection(): HTMLElement {
     ),
     h('p', { className: 'muted' }, `最近同步：${dateTime(a.lastSyncAt)}`),
     a.syncStatus === 'error' && a.syncError ? h('p', { className: 'bad-text' }, a.syncError) : null,
-    stale
-      ? h(
-          'p',
-          { className: 'warn-box' },
-          '官网当前登录的 Token 和 DS Balance 保存的不一样，保存的那个可能已经过期。',
-        )
-      : null,
+    stale ? h('p', { className: 'warn-box' }, staleText) : null,
     h(
       'div',
       { className: 'row' },
@@ -317,6 +433,9 @@ function accountSection(): HTMLElement {
         },
         '立即同步',
       ),
+      context.matchedBy === 'manual'
+        ? h('button', { className: 'link', onClick: () => void pickAccount(null) }, '换一个账号')
+        : null,
       h(
         'a',
         { href: `${state.settings!.serverUrl}/admin/keys`, target: '_blank', rel: 'noopener' },
@@ -324,6 +443,17 @@ function accountSection(): HTMLElement {
       ),
     ),
   );
+}
+/** What the extension could read, so a page that changed shape can be told apart from a setup problem. */
+function diagnostics(): HTMLElement {
+  const parts = [
+    state.pageToken ? '官网登录：已读取' : '官网登录：未读到',
+    state.officialKeysError
+      ? `官网 Key 列表：读取失败（${state.officialKeysError}）`
+      : `官网 Key 列表：${state.officialKeys.length} 个`,
+    state.settings?.inline ? `页面标注：${state.badgeCount} 处` : '页面标注：已关闭',
+  ];
+  return h('p', { className: 'diag' }, parts.join(' · '));
 }
 async function saveToken(accountId: string): Promise<string> {
   const token = readPageToken();
@@ -406,6 +536,7 @@ function render(): void {
   );
   if (state.notice)
     body.append(h('p', { className: `notice ${state.notice.tone}`, role: 'status' }, state.notice.text));
+  if (state.settings && updateAvailable()) body.append(updateSection());
   if (!state.settings) {
     body.append(
       h('p', {}, '还没有连接 DS Balance。'),
@@ -465,6 +596,7 @@ function render(): void {
           ),
         );
     }
+    body.append(diagnostics());
   }
   view.append(body);
 }
@@ -631,34 +763,82 @@ function scheduleBadges(): void {
   window.clearTimeout(badgeTimer);
   badgeTimer = window.setTimeout(placeBadges, 300);
 }
-const onKeyPages = () => /api[_-]?keys|usage/i.test(location.pathname);
+const normalize = (text: string) => text.replace(/\s+/g, ' ').trim();
+const CELL = 'td, th, [role="cell"], [role="gridcell"]';
+const ROW = 'tr, [role="row"]';
+/** A redacted key as the page may print it: same first 6 and last 4 characters, stars in between. */
+function maskMatches(text: string, mask: string): boolean {
+  return (
+    mask.length > 10 &&
+    text.length >= 10 &&
+    text.length <= 80 &&
+    text.includes('*') &&
+    text.startsWith(mask.slice(0, 6)) &&
+    text.endsWith(mask.slice(-4))
+  );
+}
 function placeBadges(): void {
-  const enabled = state.settings?.inline && onKeyPages() && account();
+  const enabled = state.settings?.inline && account();
   if (!enabled) {
     document.querySelectorAll(BADGE).forEach((el) => el.remove());
+    setBadgeCount(0);
     return;
   }
   const registered = new Map(state.context!.keys.map((k) => [k.officialKeyName, k]));
   const missing = new Map(unregistered().map((k) => [k.name, k]));
   const names = new Set([...registered.keys(), ...missing.keys()]);
+  const masks = state.officialKeys.filter((k) => k.maskedKey && names.has(k.name));
+  // One badge per key and row: a name on the page wins over its redacted key.
+  const anchors = new Map<Element, { name: string; container: Element; byName: boolean }>();
   const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-  const targets: [HTMLElement, string][] = [];
   for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-    const text = node.nodeValue?.trim();
     const parent = node.parentElement;
-    if (!text || !names.has(text) || !parent) continue;
-    if (parent.closest(`#ds-balance-extension, ${BADGE}, script, style, textarea, input, select, option`))
+    if (!parent) continue;
+    const text = normalize(node.nodeValue ?? '');
+    if (!text || text.length > 300) continue;
+    let name = names.has(text) ? text : '';
+    const byName = !!name;
+    if (!name) name = masks.find((k) => maskMatches(text, k.maskedKey))?.name ?? '';
+    if (!name) continue;
+    if (
+      parent.closest(
+        `#ds-balance-extension, ${BADGE}, script, style, textarea, input, select, option, svg, [contenteditable="true"]`,
+      )
+    )
       continue;
-    targets.push([parent, text]);
+    // Inside a table cell the badge goes on its own line in that cell, outside any clipped name box.
+    const container = parent.closest(CELL) ?? parent;
+    const row = container.closest(ROW) ?? container;
+    const previous = anchors.get(row);
+    if (previous && (previous.byName || !byName)) continue;
+    anchors.set(row, { name, container, byName });
   }
-  for (const [parent, name] of targets) {
-    const existing = parent.querySelector(`:scope > ${BADGE}`);
+  const keep = new Set<Element>();
+  for (const { name, container } of anchors.values()) {
+    const existing = container.querySelector(`:scope > ${BADGE}`);
     const signature = badgeSignature(registered.get(name), name);
-    if (existing?.getAttribute('data-signature') === signature) continue;
+    if (existing?.getAttribute('data-signature') === signature) {
+      keep.add(existing);
+      continue;
+    }
     existing?.remove();
-    parent.append(badge(registered.get(name) ?? null, missing.get(name), signature));
+    const el = badge(registered.get(name) ?? null, missing.get(name), signature);
+    if (container.matches(CELL)) el.style.cssText = BLOCK_BADGE;
+    container.append(el);
+    keep.add(el);
   }
+  document.querySelectorAll(BADGE).forEach((el) => {
+    if (!keep.has(el)) el.remove();
+  });
+  setBadgeCount(keep.size);
 }
+function setBadgeCount(count: number): void {
+  if (state.badgeCount === count) return;
+  state.badgeCount = count;
+  if (state.open) render();
+}
+const INLINE_BADGE = 'all: initial; display: inline-block; margin-left: 10px; vertical-align: middle;';
+const BLOCK_BADGE = 'all: initial; display: block; margin-top: 6px; max-width: 100%;';
 function badgeSignature(key: ApiKey | undefined, name: string): string {
   return key
     ? `${key.id}:${key.budget}:${key.remaining}:${key.ownerId}:${key.forecast?.daysLeft}`
@@ -667,7 +847,7 @@ function badgeSignature(key: ApiKey | undefined, name: string): string {
 function badge(key: ApiKey | null, official: OfficialKeyLite | undefined, signature: string): HTMLElement {
   const el = document.createElement(BADGE);
   el.setAttribute('data-signature', signature);
-  el.style.cssText = 'all: initial; display: inline-block; margin-left: 8px; vertical-align: middle;';
+  el.style.cssText = INLINE_BADGE;
   const shadow = el.attachShadow({ mode: 'open' });
   const low =
     key && key.budget > 0 && (key.remaining <= key.alertThreshold || (key.forecast?.daysLeft ?? 99) <= 7);

@@ -177,6 +177,9 @@ function ExtensionPanel() {
             和下面生成的访问令牌。
           </li>
           <li>登录 platform.deepseek.com，API Key 旁会出现预算标注，页面右下角有 DS Balance 面板。</li>
+          <li>
+            更新：在插件设置里填写插件所在的文件夹。有新版本时，面板会给出一条更新命令，粘贴到终端运行后点「重新加载插件」即可。
+          </li>
         </ol>
         <form
           className="inline-field"

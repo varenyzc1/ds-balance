@@ -107,3 +107,36 @@ button:disabled {
 #status.warn {
   color: #b45309;
 }
+
+.update {
+  margin-top: 32px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line, #e3e6eb);
+}
+.update h2 {
+  font-size: 16px;
+  margin: 0 0 8px;
+}
+.update pre {
+  margin: 12px 0;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: #f5f6f8;
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.muted {
+  color: #6b7280;
+}
+#update-status.new {
+  color: #b45309;
+  font-weight: 600;
+}
+@media (prefers-color-scheme: dark) {
+  .update pre {
+    background: #26262a;
+  }
+}

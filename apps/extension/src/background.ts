@@ -1,8 +1,9 @@
-import { readSettings, type ApiReply, type Message } from './shared';
+import { readSettings, type ApiReply, type Message, type UpdateInfo } from './shared';
 
 /** Paths the extension ever calls; the server enforces the same list for its access tokens. */
 const ALLOWED = [
   /^\/admin\/ext\/context$/,
+  /^\/admin\/ext\/version$/,
   /^\/admin\/ext\/accounts\/[\w-]+\/token$/,
   /^\/admin\/accounts\/[\w-]+\/sync$/,
   /^\/admin\/keys$/,
@@ -10,9 +11,32 @@ const ALLOWED = [
   /^\/admin\/keys\/[\w-]+\/budget-history$/,
 ];
 
-async function handle(message: Message): Promise<ApiReply> {
+async function installedBuild(): Promise<string> {
+  try {
+    const info = (await (await fetch(chrome.runtime.getURL('build.json'))).json()) as { build?: string };
+    return typeof info.build === 'string' ? info.build : '';
+  } catch {
+    return '';
+  }
+}
+async function updateInfo(): Promise<UpdateInfo> {
+  const installed = await installedBuild();
+  const reply = await handle({ type: 'api', method: 'GET', path: '/admin/ext/version' });
+  const latest = reply.ok ? (reply.data as { build?: string; version?: string }) : null;
+  return { installed, latest: latest?.build ?? null, version: latest?.version ?? null };
+}
+
+async function handle(message: Message, tabId?: number): Promise<ApiReply> {
   if (message.type === 'open-options') {
     await chrome.runtime.openOptionsPage();
+    return { ok: true, data: null };
+  }
+  if (message.type === 'update-info') return { ok: true, data: await updateInfo() };
+  if (message.type === 'reload') {
+    // Reloads the unpacked extension from its folder, picking up files an update copied there; the
+    // restarted worker then reloads the tab that asked, so the new content script runs in it.
+    if (tabId !== undefined) await chrome.storage.local.set({ reloadTab: tabId });
+    setTimeout(() => chrome.runtime.reload(), 100);
     return { ok: true, data: null };
   }
   if (!ALLOWED.some((pattern) => pattern.test(message.path)))
@@ -44,10 +68,19 @@ async function handle(message: Message): Promise<ApiReply> {
   };
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const typed = message as Message;
-  if (!typed || (typed.type !== 'api' && typed.type !== 'open-options')) return;
-  handle(typed).then(sendResponse, () => sendResponse({ ok: false, status: 0, error: '插件内部错误' }));
+  if (!typed || !['api', 'open-options', 'update-info', 'reload'].includes(typed.type)) return;
+  handle(typed, sender.tab?.id).then(sendResponse, () =>
+    sendResponse({ ok: false, status: 0, error: '插件内部错误' }),
+  );
   return true;
 });
 chrome.action.onClicked.addListener(() => void chrome.runtime.openOptionsPage());
+
+// After a reload asked for by a page: reload that page so it runs the new content script.
+void chrome.storage.local.get(['reloadTab']).then(async ({ reloadTab }) => {
+  if (typeof reloadTab !== 'number') return;
+  await chrome.storage.local.remove(['reloadTab']);
+  await chrome.tabs.reload(reloadTab).catch(() => {});
+});

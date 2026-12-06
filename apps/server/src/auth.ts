@@ -76,6 +76,7 @@ export function issueSession(user: UserRow, res: Response): SessionResponse {
  */
 const TOKEN_ROUTES: [string, RegExp][] = [
   ['POST', /^\/admin\/ext\/context$/],
+  ['GET', /^\/admin\/ext\/version$/],
   ['POST', /^\/admin\/ext\/accounts\/[^/]+\/token$/],
   ['POST', /^\/admin\/accounts\/[^/]+\/sync$/],
   ['GET', /^\/admin\/keys$/],

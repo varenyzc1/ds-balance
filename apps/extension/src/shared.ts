@@ -5,7 +5,13 @@ export interface Settings {
   inline: boolean;
 }
 export type ApiRequest = { type: 'api'; method: 'GET' | 'POST' | 'PATCH'; path: string; body?: unknown };
-export type Message = ApiRequest | { type: 'open-options' };
+export type Message = ApiRequest | { type: 'open-options' } | { type: 'update-info' } | { type: 'reload' };
+/** The installed build and the one the server offers; latest is null when the server could not say. */
+export interface UpdateInfo {
+  installed: string;
+  latest: string | null;
+  version: string | null;
+}
 export type ApiReply<T = unknown> =
   { ok: true; data: T } | { ok: false; status: number; error: string; code?: string };
 
@@ -60,3 +66,46 @@ export class ApiFailure extends Error {
 /** Plain HTTP to anything but this machine: the access token and official login travel readable. */
 export const insecure = (origin: string): boolean =>
   origin.startsWith('http://') && !/^http:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|$)/.test(origin);
+
+/** Where the admin unpacked the extension, to build the update command (optional). */
+export async function readFolder(): Promise<string> {
+  const saved = await chrome.storage.local.get(['folder']);
+  return typeof saved.folder === 'string' ? saved.folder : '';
+}
+export const isWindows = () => /Windows/i.test(navigator.userAgent);
+/**
+ * One command that downloads the current build from the server and copies it over the unpacked
+ * folder. It refuses to touch a folder that does not already hold the extension (no manifest.json).
+ */
+export function updateCommand(serverUrl: string, folder: string, windows = isWindows()): string {
+  const zipUrl = `${serverUrl}/admin/downloads/ds-balance-extension.zip`;
+  const dir = folder.trim().replace(/[\\/]+$/, '');
+  if (windows) {
+    const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
+    return [
+      `$d=${q(dir)}; if (Test-Path (Join-Path $d 'manifest.json')) {`,
+      `$t=Join-Path $env:TEMP ('dsb-'+[guid]::NewGuid()); New-Item -ItemType Directory $t | Out-Null;`,
+      `Invoke-WebRequest ${q(zipUrl)} -OutFile "$t\\x.zip"; Expand-Archive "$t\\x.zip" $t;`,
+      `Copy-Item "$t\\ds-balance-extension\\*" $d -Recurse -Force; Remove-Item $t -Recurse; '已更新' }`,
+      `else { '这个文件夹里没有插件（找不到 manifest.json），请检查插件设置里的文件夹' }`,
+    ].join(' ');
+  }
+  const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
+  const target = dir === '~' ? '"$HOME"' : dir.startsWith('~/') ? `"$HOME"/${q(dir.slice(2))}` : q(dir);
+  return (
+    `d=${target}; if [ -f "$d/manifest.json" ]; then t=$(mktemp -d) && ` +
+    `curl -fsSL ${q(zipUrl)} -o "$t/x.zip" && unzip -q "$t/x.zip" -d "$t" && ` +
+    `cp -R "$t/ds-balance-extension/." "$d/" && rm -rf "$t" && echo 已更新; ` +
+    `else echo '这个文件夹里没有插件（找不到 manifest.json），请检查插件设置里的文件夹'; fi`
+  );
+}
+
+/** Asks the background worker whether the server offers a newer build. */
+export async function checkUpdate(): Promise<UpdateInfo | null> {
+  try {
+    const reply = await chrome.runtime.sendMessage<ApiReply<UpdateInfo>>({ type: 'update-info' });
+    return reply?.ok ? reply.data : null;
+  } catch {
+    return null;
+  }
+}
