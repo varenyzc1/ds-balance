@@ -82,8 +82,11 @@ export function updateCommand(serverUrl: string, folder: string, windows = isWin
   const dir = folder.trim().replace(/[\\/]+$/, '');
   if (windows) {
     const q = (s: string) => `'${s.replace(/'/g, "''")}'`;
+    // A relative folder means one under the home folder, wherever the terminal happens to be.
+    const absolute = /^([a-z]:|[\\/]|~)/i.test(dir);
+    const target = absolute ? q(dir) : `(Join-Path $HOME ${q(dir)})`;
     return [
-      `$d=${q(dir)}; if (Test-Path (Join-Path $d 'manifest.json')) {`,
+      `$d=${target}; if (Test-Path (Join-Path $d 'manifest.json')) {`,
       `$t=Join-Path $env:TEMP ('dsb-'+[guid]::NewGuid()); New-Item -ItemType Directory $t | Out-Null;`,
       `Invoke-WebRequest ${q(zipUrl)} -OutFile "$t\\x.zip"; Expand-Archive "$t\\x.zip" $t;`,
       `Copy-Item "$t\\ds-balance-extension\\*" $d -Recurse -Force; Remove-Item $t -Recurse; '已更新' }`,
@@ -91,7 +94,15 @@ export function updateCommand(serverUrl: string, folder: string, windows = isWin
     ].join(' ');
   }
   const q = (s: string) => `'${s.replace(/'/g, `'\\''`)}'`;
-  const target = dir === '~' ? '"$HOME"' : dir.startsWith('~/') ? `"$HOME"/${q(dir.slice(2))}` : q(dir);
+  // A relative folder means one under the home folder, wherever the terminal happens to be.
+  const target =
+    dir === '~'
+      ? '"$HOME"'
+      : dir.startsWith('~/')
+        ? `"$HOME"/${q(dir.slice(2))}`
+        : dir.startsWith('/')
+          ? q(dir)
+          : `"$HOME"/${q(dir)}`;
   return (
     `d=${target}; if [ -f "$d/manifest.json" ]; then t=$(mktemp -d) && ` +
     `curl -fsSL ${q(zipUrl)} -o "$t/x.zip" && unzip -q "$t/x.zip" -d "$t" && ` +

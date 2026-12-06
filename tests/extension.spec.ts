@@ -419,8 +419,16 @@ test('the update command copies the server build over the unpacked folder, and o
     cpSync(extensionPath, folder, { recursive: true });
     writeFileSync(path.join(folder, 'build.json'), '{"version":"0.0.1","build":"oldoldoldold"}');
     writeFileSync(path.join(folder, 'content.js'), '/* old */');
-    const run = (dir: string) =>
-      execFileSync('bash', ['-c', updateCommand(server, dir, false)], { encoding: 'utf8' });
+    const run = (dir: string, home = os.homedir()) =>
+      execFileSync('bash', ['-c', updateCommand(server, dir, false)], {
+        encoding: 'utf8',
+        cwd: os.tmpdir(),
+        env: { ...process.env, HOME: home },
+      });
+    // Typed without ~/ (like Documents/ds-balance-extension/): taken from the home folder, wherever the shell is.
+    expect(run("my ext's folder/", base)).toContain('已更新');
+    writeFileSync(path.join(folder, 'build.json'), '{"version":"0.0.1","build":"oldoldoldold"}');
+    writeFileSync(path.join(folder, 'content.js'), '/* old */');
     expect(run(folder)).toContain('已更新');
     const latest = readFileSync('apps/web/dist/downloads/ds-balance-extension.json', 'utf8');
     expect(readFileSync(path.join(folder, 'build.json'), 'utf8')).toBe(latest);
