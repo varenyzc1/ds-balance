@@ -34,10 +34,19 @@ async function handle(message: Message, tabId?: number): Promise<ApiReply> {
     return { ok: true, data: null };
   }
   if (message.type === 'update-info') return { ok: true, data: await updateInfo() };
+  if (message.type === 'open-update') {
+    const query = new URLSearchParams({
+      install: '1',
+      ...(tabId !== undefined ? { tab: String(tabId) } : {}),
+    });
+    await chrome.tabs.create({ url: chrome.runtime.getURL(`update.html?${query}`) });
+    return { ok: true, data: null };
+  }
   if (message.type === 'reload') {
     // Reloads the unpacked extension from its folder, picking up files an update copied there; the
     // restarted worker then reloads the tab that asked, so the new content script runs in it.
-    if (tabId !== undefined) await chrome.storage.local.set({ reloadTab: tabId });
+    const target = message.tabId ?? tabId;
+    if (target !== undefined) await chrome.storage.local.set({ reloadTab: target });
     setTimeout(() => chrome.runtime.reload(), 100);
     return { ok: true, data: null };
   }
@@ -72,7 +81,7 @@ async function handle(message: Message, tabId?: number): Promise<ApiReply> {
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   const typed = message as Message;
-  if (!typed || !['api', 'open-options', 'update-info', 'reload'].includes(typed.type)) return;
+  if (!typed || !['api', 'open-options', 'update-info', 'reload', 'open-update'].includes(typed.type)) return;
   handle(typed, sender.tab?.id).then(sendResponse, () =>
     sendResponse({ ok: false, status: 0, error: '插件内部错误' }),
   );

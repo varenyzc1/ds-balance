@@ -13,7 +13,9 @@ rmSync(dist, { recursive: true, force: true });
 mkdirSync(dist, { recursive: true });
 
 await build({
-  entryPoints: ['background', 'content', 'options'].map((name) => path.join(here, 'src', `${name}.ts`)),
+  entryPoints: ['background', 'content', 'options', 'update'].map((name) =>
+    path.join(here, 'src', `${name}.ts`),
+  ),
   outdir: dist,
   bundle: true,
   format: 'iife',
@@ -130,7 +132,13 @@ const webDist = path.join(here, '../web/dist');
 if (existsSync(webDist)) {
   mkdirSync(path.join(webDist, 'downloads'), { recursive: true });
   writeFileSync(path.join(webDist, 'downloads', 'ds-balance-extension.zip'), archive);
-  writeFileSync(path.join(webDist, 'downloads', 'ds-balance-extension.json'), info);
+  // What the extension's update page checks the download against before writing a single file.
+  const release = {
+    ...JSON.parse(info),
+    size: archive.length,
+    sha256: createHash('sha256').update(archive).digest('hex'),
+  };
+  writeFileSync(path.join(webDist, 'downloads', 'ds-balance-extension.json'), JSON.stringify(release) + '\n');
 }
 console.log(
   `extension: ${files.length} files, zip ${(archive.length / 1024).toFixed(1)} KiB, build ${JSON.parse(info).build}`,

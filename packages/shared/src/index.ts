@@ -354,6 +354,9 @@ export interface ExtensionVersion {
   version: string;
   /** Content hash of the build: changes whenever any file of the extension changes. */
   build: string;
+  /** The zip at /api/admin/ext/package: its byte size and SHA-256, checked before installing it. */
+  size?: number;
+  sha256?: string;
 }
 export interface ExtensionContextInput {
   /** SHA-256 hex of the page's userToken; the token itself is only sent when saving it. */

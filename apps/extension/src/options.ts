@@ -96,6 +96,9 @@ document.getElementById('copy')!.addEventListener('click', async (event) => {
   await navigator.clipboard.writeText(commandText.textContent ?? '');
   button.textContent = '已复制，粘贴到终端运行';
 });
+document.getElementById('open-update')!.addEventListener('click', () => {
+  window.open(chrome.runtime.getURL('update.html'), '_blank');
+});
 document.getElementById('reload')!.addEventListener('click', () => {
   void chrome.runtime.sendMessage({ type: 'reload' });
 });

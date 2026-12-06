@@ -22,7 +22,6 @@ import {
   insecure,
   readFolder,
   readSettings,
-  updateCommand,
   type Settings,
   type UpdateInfo,
 } from './shared';
@@ -323,8 +322,6 @@ const updateAvailable = () =>
   !!state.update?.latest && !!state.update.installed && state.update.latest !== state.update.installed;
 /** Shown at the top of the panel when the server offers a newer build. */
 function updateSection(): HTMLElement {
-  const folder = state.folder.trim();
-  const command = folder ? updateCommand(state.settings!.serverUrl, folder) : '';
   return h(
     'section',
     { className: 'update-box' },
@@ -332,49 +329,20 @@ function updateSection(): HTMLElement {
     h(
       'p',
       { className: 'muted' },
-      folder
-        ? '复制下面的命令，粘贴到终端运行，然后点“重新加载插件”。'
-        : '先在插件设置里填写插件所在的文件夹，就能生成一键更新命令。',
+      '点「立即更新」会打开更新页，在原文件夹里直接更新，完成后自动重新加载插件并刷新本页。第一次需要选择插件所在的文件夹并允许修改。',
     ),
-    command ? h('pre', {}, command) : null,
     h(
       'div',
       { className: 'row' },
-      command
-        ? h(
-            'button',
-            {
-              className: 'primary',
-              onClick: async (e: Event) => {
-                const button = e.currentTarget as HTMLButtonElement;
-                try {
-                  await navigator.clipboard.writeText(command);
-                  button.textContent = '已复制，粘贴到终端运行';
-                } catch {
-                  button.textContent = '复制失败，请手动选中命令';
-                }
-              },
-            },
-            '复制更新命令',
-          )
-        : h(
-            'button',
-            {
-              className: 'primary',
-              onClick: () => void chrome.runtime.sendMessage({ type: 'open-options' }),
-            },
-            '打开插件设置',
-          ),
       h(
         'button',
-        {
-          onClick: () => {
-            void chrome.runtime.sendMessage({ type: 'reload' }).catch(() => {});
-            // The restarted extension reloads this tab itself; this is the fallback if it does not.
-            window.setTimeout(() => location.reload(), 3000);
-          },
-        },
-        '重新加载插件',
+        { className: 'primary', onClick: () => void chrome.runtime.sendMessage({ type: 'open-update' }) },
+        '立即更新',
+      ),
+      h(
+        'button',
+        { className: 'link', onClick: () => void chrome.runtime.sendMessage({ type: 'open-options' }) },
+        '改用命令更新',
       ),
     ),
   );

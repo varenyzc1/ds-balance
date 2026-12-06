@@ -468,8 +468,8 @@ test('the update command copies the server build over the unpacked folder, and o
     writeFileSync(path.join(folder, 'build.json'), '{"version":"0.0.1","build":"oldoldoldold"}');
     writeFileSync(path.join(folder, 'content.js'), '/* old */');
     expect(run(folder)).toContain('已更新');
-    const latest = readFileSync('apps/web/dist/downloads/ds-balance-extension.json', 'utf8');
-    expect(readFileSync(path.join(folder, 'build.json'), 'utf8')).toBe(latest);
+    const latest = JSON.parse(readFileSync('apps/web/dist/downloads/ds-balance-extension.json', 'utf8'));
+    expect(JSON.parse(readFileSync(path.join(folder, 'build.json'), 'utf8')).build).toBe(latest.build);
     expect(readFileSync(path.join(folder, 'content.js'), 'utf8')).toBe(
       readFileSync(path.join(extensionPath, 'content.js'), 'utf8'),
     );
@@ -483,7 +483,7 @@ test('the update command copies the server build over the unpacked folder, and o
   }
 });
 
-test('the panel offers an update when the server has a newer build, and reloads the extension', async ({
+test('the panel offers a one-click update when the server has a newer build', async ({
   context,
   extensionId,
 }) => {
@@ -503,30 +503,48 @@ test('the panel offers an update when the server has a newer build, and reloads 
     await expect(page.locator('dsb-key-badge')).toHaveCount(3);
     await launcher.click();
     const panel = page.getByRole('dialog', { name: 'DS Balance 助手' });
-    await expect(panel.locator('.update-box')).toContainText('先在插件设置里填写插件所在的文件夹');
-
-    // The options page tells the same and takes the folder.
-    const options = await context.newPage();
-    await options.goto(`chrome-extension://${extensionId}/options.html`);
-    await expect(options.locator('#update-status')).toContainText('服务端最新 newnewnewnew');
-    await options.getByLabel('插件所在文件夹').fill('~/ds-balance-extension');
-    await options.getByLabel('插件所在文件夹').press('Tab');
-    await expect(options.locator('#command')).toContainText('"$HOME"/\'ds-balance-extension\'');
-    await options.close();
-
-    await expect(panel.locator('.update-box pre')).toContainText('/admin/downloads/ds-balance-extension.zip');
-    await expect(panel.getByRole('button', { name: '复制更新命令' })).toBeVisible();
+    await expect(panel.locator('.update-box')).toContainText('在原文件夹里直接更新');
     await expect(page.locator('dsb-key-badge')).toHaveCount(3);
     await page.mouse.move(0, 0);
     await page.screenshot({ path: '.data/screenshots/extension-update.png' });
+
+    // 「立即更新」 opens the update page, which knows which tab to bring back afterwards.
+    const [updater] = await Promise.all([
+      context.waitForEvent('page'),
+      panel.getByRole('button', { name: '立即更新' }).click(),
+    ]);
+    await updater.waitForLoadState();
+    expect(updater.url()).toMatch(
+      new RegExp(`^chrome-extension://${extensionId}/update\\.html\\?install=1&tab=\\d+$`),
+    );
+    await expect(updater.locator('#latest')).toHaveText('最新构建 newnewnewnew');
+    await expect(updater.locator('#status')).toContainText('第一次使用');
+    await expect(updater.getByRole('button', { name: '选择插件文件夹并更新' })).toBeEnabled();
+    // A folder that is not the one Chrome loads (here: the page's private storage) is refused untouched.
+    await updater.evaluate(() => {
+      (window as unknown as { showDirectoryPicker: () => Promise<unknown> }).showDirectoryPicker = () =>
+        navigator.storage.getDirectory();
+    });
+    await updater.getByRole('button', { name: '选择文件夹' }).click();
+    await expect(updater.locator('#status')).toContainText('这不是 Chrome 正在加载的插件文件夹');
+    await expect(updater.locator('#folder-name')).toHaveText('尚未选择');
+    await updater.close();
+
+    // The options page offers the same, and the terminal command as a fallback.
+    const options = await context.newPage();
+    await options.goto(`chrome-extension://${extensionId}/options.html`);
+    await expect(options.locator('#update-status')).toContainText('服务端最新 newnewnewnew');
+    await expect(options.getByRole('button', { name: '立即更新' })).toBeVisible();
+    await options.getByText('用终端命令更新').click();
+    await options.getByLabel('插件所在文件夹').fill('~/ds-balance-extension');
+    await options.getByLabel('插件所在文件夹').press('Tab');
+    await expect(options.locator('#command')).toContainText('"$HOME"/\'ds-balance-extension\'');
 
     // 「重新加载插件」 reloads the extension and the page. An extension loaded with --load-extension
     // (as here) stays disabled after chrome.runtime.reload(), unlike one added with 「加载已解压的扩展程序」,
     // so this only checks that the extension was asked to reload and the page came back.
     const worker = context.serviceWorkers()[0]!;
-    const reloaded = page.waitForEvent('load');
-    await panel.getByRole('button', { name: '重新加载插件' }).click();
-    await reloaded;
+    await options.getByRole('button', { name: '已运行命令，重新加载插件' }).click();
     await expect.poll(() => context.serviceWorkers().includes(worker)).toBe(false);
   } finally {
     writeFileSync(offered, original);

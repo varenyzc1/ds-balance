@@ -5,6 +5,8 @@ declare namespace chrome {
     function openOptionsPage(): Promise<void>;
     function getURL(path: string): string;
     function reload(): void;
+    const id: string;
+    function getManifest(): { name: string; version: string };
     const onMessage: {
       addListener(
         callback: (
@@ -27,6 +29,7 @@ declare namespace chrome {
   }
   namespace tabs {
     function reload(tabId: number): Promise<void>;
+    function create(properties: { url: string }): Promise<unknown>;
   }
   namespace action {
     const onClicked: { addListener(callback: () => void): void };

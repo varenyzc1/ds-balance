@@ -53,27 +53,36 @@
       <section class="update" aria-labelledby="update-heading">
         <h2 id="update-heading">更新插件</h2>
         <p id="update-status" class="muted">正在检查…</p>
-        <label>
-          插件所在文件夹
-          <input
-            id="folder"
-            type="text"
-            placeholder="例如 ~/ds-balance-extension"
-            autocomplete="off"
-            spellcheck="false"
-          />
-          <small
-            >chrome://extensions 里插件卡片上「来源」显示的路径，也就是里面有 manifest.json 的那个文件夹。不以
-            / 或 ~/ 开头时按主目录下的路径算。</small
-          >
-        </label>
-        <div id="update-command" hidden>
-          <pre><code id="command"></code></pre>
-          <div class="actions">
-            <button type="button" id="copy">复制更新命令</button>
-            <button type="button" id="reload" class="secondary">已运行命令，重新加载插件</button>
-          </div>
+        <div class="actions">
+          <button type="button" id="open-update">立即更新</button>
         </div>
+        <p class="hint">
+          在插件原来的文件夹里直接更新，完成后自动重新加载。第一次需要选择插件所在的文件夹并允许修改。
+        </p>
+        <details class="manual">
+          <summary>浏览器不支持一键更新？用终端命令更新</summary>
+          <label>
+            插件所在文件夹
+            <input
+              id="folder"
+              type="text"
+              placeholder="例如 ~/ds-balance-extension"
+              autocomplete="off"
+              spellcheck="false"
+            />
+            <small
+              >chrome://extensions 里插件卡片上「来源」显示的路径，也就是里面有 manifest.json
+              的那个文件夹。不以 / 或 ~/ 开头时按主目录下的路径算。</small
+            >
+          </label>
+          <div id="update-command" hidden>
+            <pre><code id="command"></code></pre>
+            <div class="actions">
+              <button type="button" id="copy">复制更新命令</button>
+              <button type="button" id="reload" class="secondary">已运行命令，重新加载插件</button>
+            </div>
+          </div>
+        </details>
       </section>
     </main>
     <script src="options.js"></script>

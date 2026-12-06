@@ -600,10 +600,27 @@ export function createApp() {
       const info = JSON.parse(
         readFileSync(path.join(config.webDist, 'downloads', 'ds-balance-extension.json'), 'utf8'),
       ) as ExtensionVersion;
-      res.json({ version: String(info.version), build: String(info.build) } satisfies ExtensionVersion);
+      res.json({
+        version: String(info.version),
+        build: String(info.build),
+        ...(Number.isSafeInteger(info.size) && /^[0-9a-f]{64}$/.test(String(info.sha256))
+          ? { size: info.size, sha256: String(info.sha256) }
+          : {}),
+      } satisfies ExtensionVersion);
     } catch {
       throw new AppError(404, '服务端没有可下载的插件，请检查构建');
     }
+  });
+  // The zip itself, for the extension's one-click update (static downloads carry no CORS for it).
+  api.get('/admin/ext/package', (_req, res) => {
+    const file = path.join(config.webDist, 'downloads', 'ds-balance-extension.zip');
+    let bytes: Buffer;
+    try {
+      bytes = readFileSync(file);
+    } catch {
+      throw new AppError(404, '服务端没有可下载的插件，请检查构建');
+    }
+    res.set({ 'Content-Type': 'application/zip', 'Cache-Control': 'no-store' }).send(bytes);
   });
   api.post('/admin/ext/context', (req, res) => {
     const input = z

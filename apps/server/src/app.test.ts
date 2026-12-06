@@ -1309,7 +1309,26 @@ test('browser-extension tokens reach only the extension routes, without cookies 
   // The update check is open to the token (404 only when this checkout has no extension build).
   const version = await ext.get('/api/admin/ext/version').set(bearer);
   assert.ok([200, 404].includes(version.status), `unexpected ${version.status}`);
-  if (version.status === 200) assert.match(version.body.build, /^[0-9a-f]{12}$/);
+  if (version.status === 200) {
+    assert.match(version.body.build, /^[0-9a-f]{12}$/);
+    // The one-click update downloads the zip through the token API and checks it against these.
+    const pkg = await ext
+      .get('/api/admin/ext/package')
+      .set(bearer)
+      .buffer(true)
+      .parse((res, done) => {
+        const chunks: Buffer[] = [];
+        res.on('data', (c: Buffer) => chunks.push(c));
+        res.on('end', () => done(null, Buffer.concat(chunks)));
+      })
+      .expect(200);
+    assert.equal(pkg.headers['content-type'], 'application/zip');
+    if (version.body.sha256) {
+      const { createHash } = await import('node:crypto');
+      assert.equal(pkg.body.length, version.body.size);
+      assert.equal(createHash('sha256').update(pkg.body).digest('hex'), version.body.sha256);
+    }
+  } else await ext.get('/api/admin/ext/package').set(bearer).expect(404);
   // Renaming on DeepSeek: the ledger follows the new official name and keeps its history.
   const renamed = db
     .prepare("SELECT id, official_key_name AS official FROM api_keys WHERE official_key_name='alice-main'")

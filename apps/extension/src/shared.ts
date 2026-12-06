@@ -5,7 +5,14 @@ export interface Settings {
   inline: boolean;
 }
 export type ApiRequest = { type: 'api'; method: 'GET' | 'POST' | 'PATCH'; path: string; body?: unknown };
-export type Message = ApiRequest | { type: 'open-options' } | { type: 'update-info' } | { type: 'reload' };
+export type Message =
+  | ApiRequest
+  | { type: 'open-options' }
+  | { type: 'update-info' }
+  /** tabId: the page to reload once the extension restarts (else the sender's tab). */
+  | { type: 'reload'; tabId?: number }
+  /** Opens the one-click update page; it returns to the sender's tab afterwards. */
+  | { type: 'open-update' };
 /** The installed build and the one the server offers; latest is null when the server could not say. */
 export interface UpdateInfo {
   installed: string;
