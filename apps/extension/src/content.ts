@@ -12,6 +12,7 @@ import type {
   ExtensionContext,
   ExtensionTokenResult,
   ExtensionUsage,
+  UsageResponse,
   SyncResult,
 } from '@ds-balance/shared';
 import {
@@ -25,7 +26,7 @@ import {
   type Settings,
   type UpdateInfo,
 } from './shared';
-import { panelCss, badgeCss } from './styles';
+import { panelCss, badgeCss, cellCss, usageCss } from './styles';
 
 interface OfficialKeyLite {
   name: string;
@@ -490,7 +491,6 @@ function accountSection(): HTMLElement {
         },
         '立即同步',
       ),
-      h('button', { onClick: () => openAllUsage() }, '全部用量'),
       context.matchedBy === 'manual'
         ? h('button', { className: 'link', onClick: () => void pickAccount(null) }, '换一个账号')
         : null,
@@ -933,12 +933,36 @@ function placeBadges(): void {
   placeAllRange();
   const enabled = state.settings?.inline && onKeyPages() && account();
   if (!enabled) {
-    document.querySelectorAll(`${BADGE}, [${OURS}]:not([${ALL_ITEM}])`).forEach((el) => el.remove());
+    document
+      .querySelectorAll(`${BADGE}, [${OURS}]:not([${ALL_ITEM}]):not([data-dsb-all-view])`)
+      .forEach((el) => el.remove());
+    unwiden();
     setBadgeCount(0);
     return;
   }
   const table = officialTable();
+  if (table) widen(table);
   setBadgeCount(table ? placeColumn(table) : placeInline());
+}
+/**
+ * The keys page sits in a narrow centred column, so the table scrolls sideways once our column is in. Lift
+ * the max-width of the containers around it (put back on leaving the page) so it uses the window's width.
+ */
+const WIDE = 'data-dsb-wide';
+function widen(table: HTMLTableElement): void {
+  for (let el = table.parentElement; el && el !== document.body; el = el.parentElement) {
+    if (el.hasAttribute(WIDE)) continue;
+    const max = getComputedStyle(el).maxWidth;
+    if (max === 'none' || max.endsWith('%')) continue;
+    el.setAttribute(WIDE, el.style.maxWidth);
+    el.style.maxWidth = 'none';
+  }
+}
+function unwiden(): void {
+  document.querySelectorAll<HTMLElement>(`[${WIDE}]`).forEach((el) => {
+    el.style.maxWidth = el.getAttribute(WIDE) ?? '';
+    el.removeAttribute(WIDE);
+  });
 }
 /** Inserted just before the actions column, so the official sticky end column stays last. */
 function insertBeforeLast(parent: Element, el: Element): void {
@@ -953,11 +977,13 @@ function placeColumn(table: HTMLTableElement): number {
     th.className = 'ds-table-th';
     th.setAttribute(OURS, '');
     th.textContent = 'DS Balance 预算';
+    th.style.whiteSpace = 'nowrap';
     insertBeforeLast(head, th);
     const cols = table.querySelector('colgroup');
     if (cols && !cols.querySelector(`:scope > [${OURS}]`)) {
       const col = document.createElement('col');
       col.setAttribute(OURS, '');
+      col.style.width = '260px';
       insertBeforeLast(cols, col);
     }
   }
@@ -982,7 +1008,7 @@ function placeColumn(table: HTMLTableElement): number {
     td.setAttribute(OURS, '');
     td.setAttribute('data-signature', signature);
     const el = badge(key, official, signature, true);
-    el.style.cssText = 'all: initial; display: block;';
+    el.style.cssText = 'display: block; width: 240px; color: inherit; font: inherit;';
     td.replaceChildren(el);
     if (!existing) insertBeforeLast(row, td);
   }
@@ -1084,63 +1110,151 @@ function badge(
     },
     text,
   );
-  shadow.append(h('style', {}, badgeCss), button);
-  if (detailed && key)
-    shadow.append(
+  if (!detailed) {
+    shadow.append(h('style', {}, badgeCss), button);
+    return el;
+  }
+  // The table column: remaining budget over a progress bar, then owner and pace, like the admin app.
+  button.className = 'cell';
+  button.replaceChildren();
+  if (!key) button.append(h('span', { className: 'tag' }, '未登记 · 点此登记'));
+  else if (key.budget <= 0)
+    button.append(
+      h('span', { className: 'top' }, h('span', { className: 'none' }, '未分配预算')),
       h(
-        'div',
-        { className: 'detail' },
+        'span',
+        { className: 'meta' },
+        [key.name !== key.officialKeyName ? key.name : '', key.ownerName ?? '未指定归属人']
+          .filter(Boolean)
+          .join(' · '),
+      ),
+    );
+  else {
+    const percent = Math.min(100, Math.max(0, (key.used / key.budget) * 100));
+    button.append(
+      h(
+        'span',
+        { className: 'top' },
+        h(
+          'span',
+          { className: `amount${low ? ' low' : ''}` },
+          h('small', {}, '剩余 '),
+          money(key.remaining, key.currency),
+        ),
+        h('span', { className: 'of' }, `/ ${money(key.budget, key.currency)}`),
+      ),
+      h(
+        'span',
+        { className: `bar${percent >= 90 || low ? ' danger' : ''}` },
+        h('span', { style: `width:${percent}%` }),
+      ),
+      h(
+        'span',
+        { className: 'meta' },
         [
           key.name !== key.officialKeyName ? key.name : '',
           key.ownerName ?? '未指定归属人',
-          key.budget > 0 ? `预算 ${money(key.budget, key.currency)}` : '',
+          forecastLabel(key),
         ]
           .filter(Boolean)
           .join(' · '),
       ),
     );
+  }
+  shadow.append(h('style', {}, cellCss), button);
   return el;
 }
 
-/* ---------- the official usage page: 「全部」 in its date menu, from the DS Balance ledger ---------- */
-const onUsagePage = () => /\/usage/i.test(location.pathname);
+/* ---------- the official usage page: 「全部」 in its date menu, shown in place from the DS Balance ledger ---------- */
 const ALL_ITEM = 'data-dsb-all';
+/** Official content we hid while 「全部」 shows; the value is the inline display to put back. */
+const HIDDEN = 'data-dsb-hidden';
 const LAST_MONTH = ['上月', 'Last month'];
+const ALL_KEYS_LABELS = ['全部', 'All', ''];
 const PRESETS = new Set([
   ...['今天', '昨天', '近7天', '近30天', '本月', '上月'],
   ...['Today', 'Yesterday', 'Last 7 days', 'Last 30 days', 'This month', 'Last month'],
 ]);
+/** The official toolbar: span[data-filter-item=date] and span[data-filter-item=api-key], each a trigger div. */
+const dateFilter = () => document.querySelector<HTMLElement>('[data-filter-item="date"]');
+const onUsagePage = () => !!dateFilter() || /\/usage/i.test(location.pathname);
+/** A trigger is div > span label, span divider, span value, span arrow. */
+const triggerValue = (filter: Element | null) =>
+  (filter?.querySelector(':scope > div') ?? filter?.firstElementChild)?.children[2] as
+    HTMLElement | undefined;
+
+const all: {
+  active: boolean;
+  /** The date trigger's text we replaced with 「全部」, put back on leaving. */
+  label: { el: HTMLElement; text: string } | null;
+  /** Which keys the official filter shows, as loaded; null = not loaded yet. */
+  loaded: string | null;
+  result: ExtensionUsage | null;
+  error: string;
+  unknown: string[];
+  group: 'apiKey' | 'model';
+  bucket: 'day' | 'month' | null;
+} = {
+  active: false,
+  label: null,
+  loaded: null,
+  result: null,
+  error: '',
+  unknown: [],
+  group: 'apiKey',
+  bucket: null,
+};
+const allHost = h('div', { [OURS]: '', 'data-dsb-all-view': '' });
+allHost.style.cssText = 'all: initial; display: block; color: inherit;';
+const allRoot = allHost.attachShadow({ mode: 'open' });
+const allView = h('div', { className: 'all' });
+allRoot.append(h('style', {}, usageCss), allView);
+new ResizeObserver(() => {
+  if (all.active && allHost.isConnected && allHost.clientWidth !== allWidth) renderAll();
+}).observe(allHost);
+
 /**
  * The official date menu lists 今天 … 上月 then 自定义, each a div with a label span and a check span. A copy
- * of 「上月」 relabelled 「全部」 goes right after it, so it looks like theirs; it opens our all-time view.
+ * of 「上月」 relabelled 「全部」 goes right after it, so it looks like theirs.
  */
 function placeAllRange(): void {
-  const existing = document.querySelectorAll(`[${ALL_ITEM}]`);
   if (!state.settings || !onUsagePage() || !account()) {
-    existing.forEach((el) => el.remove());
+    document.querySelectorAll(`[${ALL_ITEM}]`).forEach((el) => el.remove());
+    leaveAll();
     return;
   }
   for (const span of document.querySelectorAll('span')) {
     if (!LAST_MONTH.includes(normalize(span.textContent ?? ''))) continue;
     const item = span.parentElement;
     const list = item?.parentElement;
-    if (!item || !list || list.querySelector(`:scope > [${ALL_ITEM}]`)) continue;
+    if (!item || !list) continue;
     const labels = [...list.children].map((c) => normalize(c.textContent ?? ''));
     if (labels.filter((label) => PRESETS.has(label)).length < 4) continue;
-    const copy = item.cloneNode(true) as HTMLElement;
-    copy.setAttribute(OURS, '');
-    copy.setAttribute(ALL_ITEM, '');
-    copy.title = '官网最多查 31 天；「全部」显示 DS Balance 账本里的全部用量';
-    const [label, check] = [...copy.children];
-    if (label) label.textContent = '全部';
-    else copy.textContent = '全部';
-    check?.replaceChildren();
-    copy.addEventListener('click', (event) => {
-      event.stopPropagation();
-      closeOfficialMenu();
-      openAllUsage();
-    });
-    item.after(copy);
+    let copy = list.querySelector<HTMLElement>(`:scope > [${ALL_ITEM}]`);
+    if (!copy) {
+      copy = item.cloneNode(true) as HTMLElement;
+      copy.setAttribute(OURS, '');
+      copy.setAttribute(ALL_ITEM, '');
+      copy.title = '官网最多查 31 天；「全部」按 DS Balance 账本显示全部用量';
+      const label = copy.children[0];
+      if (label) label.textContent = '全部';
+      else copy.textContent = '全部';
+      copy.children[1]?.replaceChildren();
+      copy.addEventListener('click', (event) => {
+        event.stopPropagation();
+        closeOfficialMenu();
+        enterAll();
+      });
+      item.after(copy);
+    }
+    // The check mark moves to 「全部」 while it is on.
+    const check = copy.children[1];
+    const theirs = [...list.children].find((c) => c !== copy && c.children[1]?.querySelector('svg')) as
+      HTMLElement | undefined;
+    if (all.active && theirs && check && !check.firstChild) {
+      check.append(theirs.children[1]!.firstElementChild!.cloneNode(true));
+      (theirs.children[1] as HTMLElement).style.visibility = 'hidden';
+    }
   }
 }
 /** The menu closes on a click outside it; send one, and Escape for good measure. */
@@ -1149,204 +1263,471 @@ function closeOfficialMenu(): void {
     document.body.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true }));
   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
 }
-const count = (value: number) => new Intl.NumberFormat('zh-CN').format(value);
-const shortCount = (value: number) =>
-  new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
-function openAllUsage(): void {
-  const a = account();
-  const context = state.context;
-  if (!a || !context) return;
-  const close = () => dialogLayer.replaceChildren();
-  const keys = [...context.keys].sort((x, y) => x.name.localeCompare(y.name, 'zh-CN'));
-  const select = h(
-    'select',
-    { 'aria-label': '选择 API Key', onChange: () => void load() },
-    h('option', { value: '' }, '全部 API Key'),
-    ...keys.map((k) => h('option', { value: k.id }, k.name)),
-  );
-  const content = h('div', { className: 'usage-all' });
-  async function load() {
-    content.replaceChildren(h('p', { className: 'muted' }, '正在读取…'));
-    try {
-      const result = await callApi<ExtensionUsage>(
-        'POST',
-        `/admin/ext/accounts/${a!.id}/usage`,
-        select.value ? { keyId: select.value } : {},
-      );
-      content.replaceChildren(...usageView(result, !select.value));
-    } catch (error) {
-      content.replaceChildren(h('p', { className: 'bad-text' }, (error as Error).message));
-    }
-  }
-  dialogLayer.replaceChildren(
-    h(
-      'div',
-      {
-        className: 'overlay',
-        onClick: (event: Event) => {
-          if (event.target === event.currentTarget) close();
-        },
-      },
-      h(
-        'div',
-        { className: 'dialog wide', role: 'dialog', 'aria-modal': 'true', 'aria-label': '全部用量' },
-        h(
-          'header',
-          {},
-          h('strong', {}, `全部用量 · ${a.name}`),
-          h('button', { type: 'button', className: 'ghost', 'aria-label': '关闭', onClick: close }, '×'),
-        ),
-        h(
-          'p',
-          { className: 'muted' },
-          '官网用量页最多查 31 天；这里是 DS Balance 同步保存的账本，从有记录的第一天算起。',
-        ),
-        select,
-        content,
-      ),
-    ),
-  );
-  void load();
+function enterAll(): void {
+  all.active = true;
+  all.loaded = null;
+  applyAll();
 }
-function usageView(result: ExtensionUsage, allKeys: boolean): Node[] {
-  const usage = result.usage;
-  if (!usage || !result.firstDate)
-    return [h('p', { className: 'muted' }, '账本里还没有用量记录，同步之后会出现在这里。')];
+/** Puts the official page back as it was: its content, and the trigger's own label. */
+function leaveAll(): void {
+  if (!all.active && !allHost.isConnected) return;
+  all.active = false;
+  allHost.remove();
+  document.querySelectorAll<HTMLElement>(`[${HIDDEN}]`).forEach((el) => {
+    el.style.display = el.getAttribute(HIDDEN) ?? '';
+    el.removeAttribute(HIDDEN);
+  });
+  if (all.label?.el.isConnected && all.label.el.textContent === '全部')
+    all.label.el.textContent = all.label.text;
+  all.label = null;
+}
+/** The official key filter's picks, by name ([] = all keys). */
+function filteredNames(): string[] {
+  const text = normalize(
+    triggerValue(document.querySelector('[data-filter-item="api-key"]'))?.textContent ?? '',
+  );
+  return ALL_KEYS_LABELS.includes(text) ? [] : text.split(', ').filter(Boolean);
+}
+/** Keeps our view in place of the official charts; the page re-renders them now and then. */
+function applyAll(): void {
+  const date = dateFilter();
+  const toolbar = date?.parentElement;
+  if (!all.active || !toolbar?.parentElement || !account()) {
+    if (all.active && !toolbar) return; // the page is still loading
+    leaveAll();
+    return;
+  }
+  const value = triggerValue(date);
+  if (value && normalize(value.textContent ?? '') !== '全部') {
+    all.label = { el: value, text: value.textContent ?? '' };
+    value.textContent = '全部';
+  }
+  if (allHost.previousElementSibling !== toolbar) toolbar.after(allHost);
+  for (let el = allHost.nextElementSibling; el; el = el.nextElementSibling)
+    if (el instanceof HTMLElement && !el.hasAttribute(HIDDEN)) {
+      el.setAttribute(HIDDEN, el.style.display);
+      el.style.display = 'none';
+    }
+  allHost.classList.toggle('dark', pageIsDark(toolbar));
+  const names = filteredNames();
+  const signature = names.join('\n');
+  if (all.loaded !== signature) {
+    all.loaded = signature;
+    void loadAll(names, signature);
+  }
+}
+async function loadAll(names: string[], signature: string): Promise<void> {
+  const a = account()!;
+  const byName = new Map(state.context!.keys.map((k) => [k.officialKeyName, k]));
+  const keys = names.map((n) => byName.get(n)).filter((k): k is ApiKey => !!k);
+  all.unknown = names.filter((n) => !byName.has(n));
+  all.result = null;
+  all.error = '';
+  renderAll();
+  if (names.length && !keys.length) return renderAll();
+  try {
+    const result = await callApi<ExtensionUsage>(
+      'POST',
+      `/admin/ext/accounts/${a.id}/usage`,
+      keys.length ? { keyIds: keys.map((k) => k.id) } : {},
+    );
+    if (all.loaded !== signature) return;
+    all.result = result;
+  } catch (error) {
+    if (all.loaded !== signature) return;
+    all.error = (error as Error).message;
+  }
+  renderAll();
+}
+/** The official page has its own light/dark theme; read it off the toolbar's text colour. */
+function pageIsDark(el: Element): boolean {
+  const [r = 0, g = 0, b = 0] = (getComputedStyle(el).color.match(/\d+(\.\d+)?/g) ?? []).map(Number);
+  return 0.299 * r + 0.587 * g + 0.114 * b > 140;
+}
+
+/* Drawing: metric cards and a stacked bar chart like the admin app's usage page. */
+const PALETTE = [
+  '#4d6bfe',
+  '#22b8cf',
+  '#f59f00',
+  '#9775fa',
+  '#12b886',
+  '#f06595',
+  '#868e96',
+  '#e8590c',
+  '#5c7cfa',
+  '#94d82d',
+];
+const SVG = 'http://www.w3.org/2000/svg';
+function svg<K extends keyof SVGElementTagNameMap>(
+  tag: K,
+  attrs: Record<string, string | number>,
+): SVGElementTagNameMap[K] {
+  const el = document.createElementNS(SVG, tag);
+  for (const [k, v] of Object.entries(attrs)) el.setAttribute(k, String(v));
+  return el;
+}
+interface Bucket {
+  label: string;
+  title: string;
+  cost: number;
+  requests: number;
+  tokens: number;
+  parts: { id: string; name: string; cost: number; requests: number }[];
+}
+function buckets(usage: UsageResponse, group: 'apiKey' | 'model', bucket: 'day' | 'month'): Bucket[] {
+  const out = new Map<string, Bucket>();
+  for (const p of usage.series) {
+    const id = bucket === 'month' ? p.date.slice(0, 7) : p.date;
+    const b =
+      out.get(id) ??
+      ({
+        label:
+          bucket === 'month'
+            ? `${Number(p.date.slice(5, 7))}月`
+            : `${Number(p.date.slice(5, 7))}/${Number(p.date.slice(8))}`,
+        title:
+          bucket === 'month'
+            ? `${p.date.slice(0, 4)}年${Number(p.date.slice(5, 7))}月`
+            : `${p.date.slice(0, 4)}年${Number(p.date.slice(5, 7))}月${Number(p.date.slice(8))}日`,
+        cost: 0,
+        requests: 0,
+        tokens: 0,
+        parts: [],
+      } satisfies Bucket);
+    b.cost += p.cost;
+    b.requests += p.requests;
+    b.tokens += p.inputTokens + p.outputTokens;
+    for (const item of (group === 'model' ? p.byModel : p.byKey) ?? []) {
+      const part = b.parts.find((x) => x.id === item.keyId);
+      if (part) {
+        part.cost += item.cost;
+        part.requests += item.requests;
+      } else b.parts.push({ id: item.keyId, name: item.name, cost: item.cost, requests: item.requests });
+    }
+    out.set(id, b);
+  }
+  return [...out.values()];
+}
+function niceMax(value: number): number {
+  if (value <= 0) return 1;
+  const step = 10 ** Math.floor(Math.log10(value));
+  for (const m of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * step >= value) return m * step;
+  return 10 * step;
+}
+let allWidth = 0;
+function renderAll(): void {
+  const dark = allHost.classList.contains('dark');
+  allView.className = `all${dark ? ' dark' : ''}`;
+  allWidth = allHost.clientWidth;
+  const r = all.result;
+  const state = (text: string, bad = false) =>
+    allView.replaceChildren(h('p', { className: `state${bad ? ' bad' : ''}` }, text));
+  if (all.error) return state(all.error, true);
+  if (all.unknown.length && !r && filteredNames().length === all.unknown.length)
+    return state(`「${all.unknown.join('、')}」还没有在 DS Balance 登记，没有账本记录。`);
+  if (!r) return state('正在读取 DS Balance 账本…');
+  const usage = r.usage;
+  if (!usage || !r.firstDate) return state('DS Balance 账本里还没有用量记录，同步之后会出现在这里。');
   const currency = usage.currency;
-  const cost = (value: number) => money(value, currency);
+  const cost = (v: number) => money(v, currency);
   const days = usage.series.length;
-  const totalCost =
-    usage.byCurrency.length > 1
-      ? usage.byCurrency.map((c) => money(c.cost, c.currency)).join(' + ')
-      : cost(usage.totals.cost);
+  const bucket = all.bucket ?? (days > 92 ? 'month' : 'day');
+  const hasModels = usage.series.some((p) => p.byModel?.length);
+  const group = all.group === 'model' && hasModels ? 'model' : 'apiKey';
   const t = usage.totals;
-  const nodes: Node[] = [
-    h(
-      'p',
-      { className: 'range' },
-      `${usage.from} 至 ${usage.to}，共 ${days} 天`,
-      result.truncated ? `（账本从 ${result.firstDate} 开始，这里只算最近 366 天）` : '',
-    ),
+  const note = h(
+    'p',
+    { className: 'note' },
+    `全部：${usage.from} ~ ${usage.to}（共 ${days} 天）· 数据来自 DS Balance 账本`,
+    r.truncated ? `，账本从 ${r.firstDate} 开始，这里只算最近 366 天` : '',
+    all.unknown.length ? `。「${all.unknown.join('、')}」未在 DS Balance 登记，不在统计内` : '',
+  );
+  const metric = (label: string, value: string, sub?: string) =>
     h(
       'div',
-      { className: 'stats' },
-      h('div', { className: 'stat' }, h('small', {}, '消费'), h('b', {}, totalCost)),
-      h('div', { className: 'stat' }, h('small', {}, '请求数'), h('b', {}, count(t.requests))),
-      h(
-        'div',
-        { className: 'stat' },
-        h('small', {}, 'Tokens'),
-        h('b', { title: count(t.inputTokens + t.outputTokens) }, shortCount(t.inputTokens + t.outputTokens)),
-        h(
-          'small',
-          {},
-          `输入 ${shortCount(t.inputTokens)} · 输出 ${shortCount(t.outputTokens)} · 缓存命中 ${shortCount(t.cacheHitTokens)}`,
-        ),
-      ),
+      { className: 'card metric' },
+      h('div', { className: 'label' }, label),
+      h('strong', {}, value),
+      sub ? h('small', {}, sub) : null,
+    );
+  const metrics = h(
+    'div',
+    { className: 'metrics' },
+    metric(
+      '消费金额',
+      usage.byCurrency.length > 1
+        ? usage.byCurrency.map((c) => money(c.cost, c.currency)).join(' + ')
+        : cost(t.cost),
     ),
-  ];
-  // Per month, newest first.
-  const months = new Map<string, { cost: number; requests: number }>();
-  for (const point of usage.series) {
-    const month = point.date.slice(0, 7);
-    const sum = months.get(month) ?? { cost: 0, requests: 0 };
-    sum.cost += point.cost;
-    sum.requests += point.requests;
-    months.set(month, sum);
-  }
-  const monthRows = [...months].reverse();
-  const top = Math.max(...monthRows.map(([, m]) => m.cost), 0);
-  nodes.push(
-    h('h4', {}, '按月'),
-    h(
-      'ul',
-      { className: 'bars' },
-      ...monthRows.map(([month, m]) =>
-        h(
-          'li',
-          {},
-          h('span', {}, month),
-          h(
-            'span',
-            { className: 'track' },
-            h('span', { className: 'bar', style: `width: ${top ? (m.cost / top) * 100 : 0}%` }),
-          ),
-          h('span', { className: 'num' }, cost(m.cost)),
-          h('small', { className: 'num' }, `${count(m.requests)} 次`),
-        ),
-      ),
+    metric('请求数', count(t.requests)),
+    metric(
+      'Tokens',
+      shortCount(t.inputTokens + t.outputTokens),
+      `输入 ${shortCount(t.inputTokens)} · 输出 ${shortCount(t.outputTokens)} · 缓存命中 ${shortCount(t.cacheHitTokens)}`,
     ),
   );
-  const table = (
-    title: string,
-    head: string,
-    rows: { name: string; cost: number; requests: number; tokens: number }[],
-  ) =>
-    rows.length
-      ? [
-          h('h4', {}, title),
-          h(
-            'table',
-            {},
-            h(
-              'thead',
-              {},
-              h(
-                'tr',
-                {},
-                h('th', {}, head),
-                h('th', { className: 'num' }, '消费'),
-                h('th', { className: 'num' }, '请求数'),
-                h('th', { className: 'num' }, 'Tokens'),
-              ),
-            ),
-            h(
-              'tbody',
-              {},
-              ...rows.map((r) =>
-                h(
-                  'tr',
-                  {},
-                  h('td', {}, r.name),
-                  h('td', { className: 'num' }, cost(r.cost)),
-                  h('td', { className: 'num' }, count(r.requests)),
-                  h('td', { className: 'num', title: count(r.tokens) }, shortCount(r.tokens)),
-                ),
-              ),
-            ),
+  const segment = <T extends string>(options: [T, string][], value: T, pick: (v: T) => void) =>
+    h(
+      'div',
+      { className: 'segment', role: 'group' },
+      ...options.map(([v, label]) =>
+        h(
+          'button',
+          {
+            type: 'button',
+            className: v === value ? 'on' : '',
+            'aria-pressed': String(v === value),
+            onClick: () => pick(v),
+          },
+          label,
+        ),
+      ),
+    );
+  const data = buckets(usage, group, bucket);
+  const totals = new Map<string, { name: string; cost: number }>();
+  for (const b of data)
+    for (const p of b.parts) {
+      const s = totals.get(p.id) ?? { name: p.name, cost: 0 };
+      s.cost += p.cost;
+      totals.set(p.id, s);
+    }
+  const groups = [...totals].sort((a, b) => b[1].cost - a[1].cost);
+  const colors = new Map(groups.map(([id], i) => [id, PALETTE[i % PALETTE.length]!]));
+  const chartCard = h(
+    'div',
+    { className: 'card chart-card' },
+    h(
+      'div',
+      { className: 'chart-head' },
+      h('div', {}, h('div', { className: 'label' }, '消费金额'), h('strong', {}, cost(t.cost))),
+      h(
+        'div',
+        { className: 'controls' },
+        hasModels
+          ? segment<'apiKey' | 'model'>(
+              [
+                ['apiKey', '按 API Key'],
+                ['model', '按模型'],
+              ],
+              group,
+              (v) => {
+                all.group = v;
+                renderAll();
+              },
+            )
+          : null,
+        segment<'day' | 'month'>(
+          [
+            ['day', '按日'],
+            ['month', '按月'],
+          ],
+          bucket,
+          (v) => {
+            all.bucket = v;
+            renderAll();
+          },
+        ),
+      ),
+    ),
+    drawChart(data, colors, cost, dark),
+    groups.length
+      ? h(
+          'div',
+          { className: 'legend' },
+          ...groups.map(([id, g]) =>
+            h('span', {}, h('i', { style: `background:${colors.get(id)}` }), g.name),
           ),
-        ]
-      : [];
-  if (allKeys)
-    nodes.push(
-      ...table(
-        '按 API Key',
-        'API Key',
-        usage.byKey
+        )
+      : null,
+  );
+  const rows =
+    group === 'model'
+      ? (usage.models ?? []).map((m) => ({
+          id: m.model,
+          name: m.model,
+          cost: m.cost,
+          requests: m.requests,
+          tokens: m.inputTokens + m.outputTokens,
+        }))
+      : usage.byKey
           .filter((k) => k.cost > 0 || k.requests > 0)
           .sort((x, y) => y.cost - x.cost)
           .map((k) => ({
+            id: k.keyId,
             name: k.name,
             cost: k.cost,
             requests: k.requests,
             tokens: k.inputTokens + k.outputTokens,
-          })),
-      ),
-    );
-  nodes.push(
-    ...table(
-      '按模型',
-      '模型',
-      (usage.models ?? []).map((m) => ({
-        name: m.model,
-        cost: m.cost,
-        requests: m.requests,
-        tokens: m.inputTokens + m.outputTokens,
-      })),
-    ),
-  );
-  return nodes;
+          }));
+  const table = rows.length
+    ? h(
+        'div',
+        { className: 'card' },
+        h('div', { className: 'label' }, group === 'model' ? '按模型' : '按 API Key'),
+        h(
+          'table',
+          {},
+          h(
+            'thead',
+            {},
+            h(
+              'tr',
+              {},
+              h('th', {}, group === 'model' ? '模型' : 'API Key'),
+              h('th', { className: 'num' }, '消费金额'),
+              h('th', { className: 'num' }, '占比'),
+              h('th', { className: 'num' }, '请求数'),
+              h('th', { className: 'num' }, 'Tokens'),
+            ),
+          ),
+          h(
+            'tbody',
+            {},
+            ...rows.map((row) =>
+              h(
+                'tr',
+                {},
+                h(
+                  'td',
+                  {},
+                  h('i', { className: 'swatch', style: `background:${colors.get(row.id) ?? PALETTE[0]}` }),
+                  row.name,
+                ),
+                h('td', { className: 'num' }, cost(row.cost)),
+                h(
+                  'td',
+                  { className: 'num' },
+                  t.cost > 0 ? `${((row.cost / t.cost) * 100).toFixed(1)}%` : '-',
+                ),
+                h('td', { className: 'num' }, count(row.requests)),
+                h('td', { className: 'num', title: count(row.tokens) }, shortCount(row.tokens)),
+              ),
+            ),
+          ),
+        ),
+      )
+    : null;
+  allView.replaceChildren(note, metrics, chartCard, table ?? '');
 }
+function drawChart(
+  data: Bucket[],
+  colors: Map<string, string>,
+  cost: (v: number) => string,
+  dark: boolean,
+): HTMLElement {
+  const wrap = h('div', { className: 'chart' });
+  const order = new Map([...colors.keys()].map((id, i) => [id, i]));
+  const width = Math.max(320, allWidth - 50);
+  const height = 280;
+  const left = 64;
+  const bottom = 26;
+  const top = 12;
+  const plot = height - top - bottom;
+  const max = niceMax(Math.max(...data.map((b) => b.cost), 0));
+  const chart = svg('svg', {
+    width,
+    height,
+    viewBox: `0 0 ${width} ${height}`,
+    role: 'img',
+    'aria-label': '消费金额柱状图',
+  });
+  const grid = dark ? '#ffffff1a' : '#0000000f';
+  const muted = dark ? '#9a9aa2' : '#8a8f98';
+  for (let i = 0; i <= 4; i++) {
+    const y = top + plot - (plot * i) / 4;
+    chart.append(svg('line', { x1: left, x2: width, y1: y, y2: y, stroke: grid }));
+    const text = svg('text', { x: left - 10, y: y + 4, 'text-anchor': 'end', fill: muted, 'font-size': 12 });
+    const value = (max * i) / 4;
+    text.textContent = value >= 10_000 ? shortCount(value) : String(Number(value.toFixed(2)));
+    chart.append(text);
+  }
+  const slot = (width - left) / Math.max(data.length, 1);
+  const barWidth = Math.max(2, Math.min(48, slot * 0.62));
+  const every = Math.max(1, Math.ceil(data.length / Math.max(1, Math.floor((width - left) / 64))));
+  const tip = h('div', { className: 'tip', hidden: true });
+  const cursor = svg('rect', {
+    y: top,
+    height: plot,
+    rx: 4,
+    fill: dark ? '#ffffff12' : '#0000000a',
+    visibility: 'hidden',
+  });
+  chart.append(cursor);
+  data.forEach((b, i) => {
+    const x = left + slot * i + (slot - barWidth) / 2;
+    let y = top + plot;
+    const parts = b.parts.length
+      ? [...b.parts].sort((p, q) => (order.get(p.id) ?? 0) - (order.get(q.id) ?? 0))
+      : [{ id: '', name: '', cost: b.cost, requests: b.requests }];
+    for (const p of parts) {
+      const hgt = (p.cost / max) * plot;
+      if (hgt <= 0) continue;
+      y -= hgt;
+      chart.append(
+        svg('rect', {
+          x,
+          y,
+          width: barWidth,
+          height: Math.max(hgt, 0.5),
+          fill: colors.get(p.id) ?? PALETTE[0]!,
+        }),
+      );
+    }
+    if (i % every === 0) {
+      const label = svg('text', {
+        x: left + slot * i + slot / 2,
+        y: height - 6,
+        'text-anchor': 'middle',
+        fill: muted,
+        'font-size': 12,
+      });
+      label.textContent = b.label;
+      chart.append(label);
+    }
+    const hit = svg('rect', { x: left + slot * i, y: top, width: slot, height: plot, fill: 'transparent' });
+    hit.addEventListener('mouseenter', () => {
+      const cw = Math.min(72, slot);
+      cursor.setAttribute('x', String(left + slot * i + (slot - cw) / 2));
+      cursor.setAttribute('width', String(cw));
+      cursor.setAttribute('visibility', 'visible');
+      const sorted = [...b.parts].sort((p, q) => q.cost - p.cost);
+      tip.replaceChildren(
+        h('div', { className: 'tip-head' }, h('strong', {}, b.title), h('span', {}, cost(b.cost))),
+        sorted.length
+          ? h(
+              'ul',
+              {},
+              ...sorted.map((p) =>
+                h(
+                  'li',
+                  {},
+                  h('span', {}, h('i', { style: `background:${colors.get(p.id)}` }), p.name),
+                  h('b', {}, cost(p.cost)),
+                  h('small', {}, `${count(p.requests)} 次`),
+                ),
+              ),
+            )
+          : h('p', {}, '没有消费'),
+        h('small', { className: 'tip-foot' }, `共 ${count(b.requests)} 次请求 · ${count(b.tokens)} tokens`),
+      );
+      tip.hidden = false;
+      const center = left + slot * i + slot / 2;
+      tip.style.left = `${center > width / 2 ? center - 16 - 260 : center + 16}px`;
+    });
+    hit.addEventListener('mouseleave', () => {
+      tip.hidden = true;
+      cursor.setAttribute('visibility', 'hidden');
+    });
+    chart.append(hit);
+  });
+  wrap.append(chart, tip);
+  return wrap;
+}
+
+const count = (value: number) => new Intl.NumberFormat('zh-CN').format(value);
+const shortCount = (value: number) =>
+  new Intl.NumberFormat('zh-CN', { notation: 'compact', maximumFractionDigits: 1 }).format(value);
 
 /*
  * The official 「编辑」 (first icon button in the last column) opens our editor instead, which also renames
@@ -1382,6 +1763,22 @@ window.addEventListener(
   true,
 );
 
+// Picking any official range (or clearing the filters) hands the page back to the official charts; this runs
+// before the page's own handler, so it sees its own label again.
+window.addEventListener(
+  'click',
+  (event) => {
+    if (!all.active || !(event.target instanceof Element)) return;
+    const item = event.target.closest(`[${ALL_ITEM}]`);
+    if (item) return;
+    const inMenu = [...document.querySelectorAll(`[${ALL_ITEM}]`)].some((ours) =>
+      ours.parentElement?.contains(event.target as Node),
+    );
+    if (inMenu || event.target.closest('[data-filter-item="clear"]')) leaveAll();
+  },
+  true,
+);
+
 /* ---------- start ---------- */
 document.documentElement.append(host);
 // A rename reloads the page; show what was saved once it is back.
@@ -1405,6 +1802,7 @@ new MutationObserver((mutations) => {
   );
   if (!external) return;
   placeAllRange();
+  if (all.active) applyAll();
   scheduleBadges();
 }).observe(document.body, { childList: true, subtree: true, characterData: true });
 chrome.storage.onChanged.addListener((_changes, area) => {

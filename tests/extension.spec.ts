@@ -65,14 +65,22 @@ const officialPage = (
   if (e.target.closest('.official-edit')) document.body.dataset.officialEdit = String(Number(document.body.dataset.officialEdit || 0) + 1);
 });</script></body></html>`;
 const usagePage = `<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><title>Usage</title></head>
-<body><script>localStorage.setItem('userToken', JSON.stringify({ value: '${PAGE_TOKEN}' }));</script>
-<div role="listbox"><div role="option">全部</div><div role="option">demo-0</div><div role="option">demo-1</div></div>
-<svg width="200" height="40"><text x="0" y="20">demo-0</text></svg>
-<ul class="legend"><li><span>demo-0</span></li><li><span>demo-1</span></li></ul>
-<button id="date-trigger">近30天</button>
+<body style="background:#1d1d20;color:#e6e6e8"><script>localStorage.setItem('userToken', JSON.stringify({ value: '${PAGE_TOKEN}' }));</script>
+<main>
+<div class="toolbar">
+  <span data-filter-item="date"><div role="button" id="date-trigger"><span>时间维度</span><span></span><span class="value">近30天</span><span>▾</span></div></span>
+  <div><span data-filter-item="api-key"><div role="button" id="key-trigger"><span>API Key</span><span></span><span class="value">全部</span><span>▾</span></div></span></div>
+</div>
+<div id="official">
+  <div role="listbox"><div role="option">全部</div><div role="option">demo-0</div><div role="option">demo-1</div></div>
+  <svg width="200" height="40"><text x="0" y="20">demo-0</text></svg>
+  <ul class="legend"><li><span>demo-0</span></li><li><span>demo-1</span></li></ul>
+</div>
+</main>
 <script>
 // Like the official date menu: rendered into a floating layer on open, closed by any click outside it.
 const presets = ['今天', '昨天', '近7天', '近30天', '本月', '上月'];
+const value = document.querySelector('#date-trigger .value');
 let menu = null;
 const closeMenu = () => { menu?.remove(); menu = null; };
 document.getElementById('date-trigger').addEventListener('click', () => {
@@ -85,16 +93,22 @@ document.getElementById('date-trigger').addEventListener('click', () => {
     item.className = 'preset-item';
     item.innerHTML = '<span class="label"></span><span class="check"></span>';
     item.firstChild.textContent = label;
-    if (label === '近30天') item.lastChild.innerHTML = '<svg width="10" height="10"></svg>';
-    item.addEventListener('click', () => { document.getElementById('date-trigger').textContent = label; closeMenu(); });
+    if (label === window.selected) item.lastChild.innerHTML = '<svg width="10" height="10"></svg>';
+    // Like React: the label only changes when the choice does.
+    item.addEventListener('click', () => {
+      if (window.selected !== label) value.textContent = label;
+      window.selected = label;
+      closeMenu();
+    });
     list.append(item);
   }
   menu.append(document.createElement('div'));
   menu.firstChild.append(list);
   document.body.append(menu);
 });
+window.selected = '近30天';
 document.addEventListener('mousedown', (e) => {
-  if (menu && !menu.contains(e.target) && e.target.id !== 'date-trigger') closeMenu();
+  if (menu && !menu.contains(e.target) && !e.target.closest('#date-trigger')) closeMenu();
 });
 </script></body></html>`;
 
@@ -250,30 +264,54 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   await usage.goto('https://platform.deepseek.com/usage');
   await usage.waitForTimeout(1500);
   await expect(usage.locator('dsb-key-badge, [data-dsb]')).toHaveCount(0);
-  // Its date menu (31 days at most) gains 「全部」, which shows the whole DS Balance ledger.
+  // Its date menu (31 days at most) gains 「全部」, which shows the whole DS Balance ledger in place.
+  const dateValue = usage.locator('#date-trigger .value');
   await usage.locator('#date-trigger').click();
   const items = usage.locator('.ds-elevated .preset-item');
   await expect(items).toHaveText(['今天', '昨天', '近7天', '近30天', '本月', '上月', '全部', '自定义']);
   await expect(items.nth(6).locator('svg')).toHaveCount(0);
   await items.nth(6).click();
   await expect(usage.locator('.ds-elevated')).toHaveCount(0);
-  await expect(usage.locator('#date-trigger')).toHaveText('近30天');
-  const all = usage.getByRole('dialog', { name: '全部用量' });
-  await expect(all).toContainText('全部用量 · DeepSeek 主账号');
-  await expect(all.locator('.range')).toContainText(/^\d{4}-\d{2}-\d{2} 至 \d{4}-\d{2}-\d{2}，共 \d+ 天/);
-  await expect(all.locator('.stat').first()).toContainText(/消费¥[\d,.]+/);
-  expect(await all.locator('.bars li').count()).toBeGreaterThan(0);
-  await expect(all.locator('table').first()).toContainText('日常编程');
-  await all.getByLabel('选择 API Key').selectOption({ label: '日常编程' });
-  await expect(all.getByText('按 API Key')).toHaveCount(0);
-  await expect(all.locator('.stat').first()).toContainText(/消费¥[\d,.]+/);
-  await all.getByRole('button', { name: '关闭' }).click();
-  await expect(all).toHaveCount(0);
-  // The menu offers it each time it opens.
+  await expect(dateValue).toHaveText('全部');
+  await expect(usage.locator('#official')).toBeHidden();
+  const view = usage.locator('[data-dsb-all-view]');
+  await expect(view.locator('.note')).toContainText(
+    /^全部：\d{4}-\d{2}-\d{2} ~ \d{4}-\d{2}-\d{2}（共 \d+ 天）· 数据来自 DS Balance 账本/,
+  );
+  await expect(view.locator('.metric').first()).toContainText(/消费金额¥[\d,.]+/);
+  await expect(view.locator('.all')).toHaveClass(/dark/);
+  expect(await view.locator('svg rect[fill="#4d6bfe"]').count()).toBeGreaterThan(0);
+  await expect(view.locator('.legend')).toContainText('日常编程');
+  await expect(view.locator('tbody tr')).toHaveCount(2);
+  // Hovering a bar explains the day.
+  await view.locator('svg rect[fill="transparent"]').last().hover();
+  await expect(view.locator('.tip')).toContainText('共');
+  await view.getByRole('button', { name: '按月' }).click();
+  await expect(view.getByRole('button', { name: '按月' })).toHaveAttribute('aria-pressed', 'true');
+  // The page's own API Key filter narrows it; a key DS Balance does not know is said so.
+  const keyValue = usage.locator('#key-trigger .value');
+  await keyValue.evaluate((el) => (el.textContent = 'demo-0'));
+  await expect(view.locator('tbody tr')).toHaveCount(1);
+  await expect(view.locator('tbody')).toContainText('日常编程');
+  await keyValue.evaluate((el) => (el.textContent = 'new-official-key'));
+  await expect(view.locator('.state')).toContainText('「new-official-key」还没有在 DS Balance 登记');
+  await keyValue.evaluate((el) => (el.textContent = '全部'));
+  await expect(view.locator('tbody tr')).toHaveCount(2);
+  // The menu now marks 「全部」; picking an official range hands the page back.
   await usage.locator('#date-trigger').click();
-  await expect(items).toHaveCount(8);
+  await expect(items.nth(6).locator('svg')).toHaveCount(1);
+  await expect(items.nth(3).locator('.check')).toBeHidden();
+  await items.nth(3).click();
+  await expect(dateValue).toHaveText('近30天');
+  await expect(usage.locator('#official')).toBeVisible();
+  await expect(view).toHaveCount(0);
+  await usage.locator('#date-trigger').click();
+  await items.nth(6).click();
+  await expect(dateValue).toHaveText('全部');
+  await usage.locator('#date-trigger').click();
   await items.nth(2).click();
-  await expect(usage.locator('#date-trigger')).toHaveText('近7天');
+  await expect(dateValue).toHaveText('近7天');
+  await expect(usage.locator('#official')).toBeVisible();
   await usage.close();
   await panel.getByRole('button', { name: '用当前登录更新 Token' }).click();
   // The demo server never talks to DeepSeek, so it refuses; a real server verifies, saves and syncs.
@@ -296,7 +334,7 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   await register.getByLabel(/^预算/).fill('50');
   await register.getByRole('button', { name: '登记', exact: true }).click();
   await expect(register).toHaveCount(0);
-  await expect(badgeOf('new-official-key')).toHaveText('剩余 ¥50.00');
+  await expect(badgeOf('new-official-key')).toContainText('剩余 ¥50.00');
   await page.mouse.move(0, 0);
   await page.screenshot({ path: '.data/screenshots/extension-official-page.png' });
 

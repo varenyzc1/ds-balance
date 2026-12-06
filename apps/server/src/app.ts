@@ -694,20 +694,28 @@ export function createApp() {
     }
     res.json(publicKeys([getKey(key.id)])[0]);
   });
-  // 「全部」 on the official usage page (which stops at 31 days): the account's whole ledger, last 366 days at most.
+  // 「全部」 on the official usage page (which stops at 31 days): the account's whole ledger, last 366 days at
+  // most; keyIds narrows it to the keys picked in the page's own API Key filter.
   api.post('/admin/ext/accounts/:id/usage', (req, res) => {
     const account = getAccount(req.params.id as string);
-    const { keyId } = z.object({ keyId: z.string().max(64).optional() }).parse(req.body ?? {});
-    const rows = keyRows().filter((k) => k.account_id === account.id);
-    if (keyId && !rows.some((k) => k.id === keyId)) throw new AppError(404, 'API key 不存在');
-    const first = firstUsageDate(keyId ? [keyId] : rows.map((k) => k.id));
+    const input = z
+      .object({
+        keyId: z.string().max(64).optional(),
+        keyIds: z.array(z.string().max(64)).max(500).optional(),
+      })
+      .parse(req.body ?? {});
+    const wanted = input.keyIds ?? (input.keyId ? [input.keyId] : []);
+    const all = keyRows().filter((k) => k.account_id === account.id);
+    const rows = wanted.length ? all.filter((k) => wanted.includes(k.id)) : all;
+    if (wanted.length && rows.length !== new Set(wanted).size) throw new AppError(404, 'API key 不存在');
+    const first = firstUsageDate(rows.map((k) => k.id));
     const today = dateInZone();
     const earliest = addDays(today, -365);
     const result: ExtensionUsage = first
       ? {
           firstDate: first,
           truncated: first < earliest,
-          usage: usageForKeys(rows, first < earliest ? earliest : first, today, keyId),
+          usage: usageForKeys(rows, first < earliest ? earliest : first, today),
         }
       : { firstDate: null, truncated: false, usage: null };
     res.json(result);

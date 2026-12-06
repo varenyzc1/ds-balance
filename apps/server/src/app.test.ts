@@ -1391,6 +1391,21 @@ test('browser-extension tokens reach only the extension routes, without cookies 
       .set(bearer)
       .send({ keyId: otherAccountKey.id })
       .expect(404);
+  const both = db.prepare('SELECT id FROM api_keys WHERE account_id=?').all(main.id) as { id: string }[];
+  const picked2 = (
+    await ext
+      .post(`/api/admin/ext/accounts/${main.id}/usage`)
+      .set(bearer)
+      .send({ keyIds: both.map((k) => k.id) })
+      .expect(200)
+  ).body;
+  assert.equal(picked2.usage.totals.requests, whole.usage.totals.requests);
+  if (otherAccountKey)
+    await ext
+      .post(`/api/admin/ext/accounts/${main.id}/usage`)
+      .set(bearer)
+      .send({ keyIds: [renamed.id, otherAccountKey.id] })
+      .expect(404);
   await ext.post('/api/admin/ext/accounts/no-such-account/usage').set(bearer).send({}).expect(404);
   // Several accounts and nothing recognised: the admin picks one; an unknown id stays unmatched.
   const picked = (
