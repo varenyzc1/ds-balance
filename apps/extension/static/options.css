@@ -58,13 +58,28 @@ label.check {
   font-weight: 400;
 }
 input[type='url'],
-input[type='password'] {
+input[type='password'],
+input[type='text'] {
+  box-sizing: border-box;
+  width: 100%;
   padding: 9px 11px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: transparent;
   color: inherit;
+  font: inherit;
   font-size: 14px;
+  font-weight: 400;
+}
+input[type='url']:focus,
+input[type='password']:focus,
+input[type='text']:focus {
+  outline: none;
+  border-color: var(--primary);
+  box-shadow: 0 0 0 3px #4d6bfe26;
+}
+small {
+  line-height: 1.6;
 }
 small {
   color: var(--muted);
@@ -139,4 +154,8 @@ button:disabled {
   .update pre {
     background: #26262a;
   }
+}
+#update-status {
+  margin: 0 0 16px;
+  font-size: 14px;
 }
