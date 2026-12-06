@@ -12,8 +12,14 @@ export class ApiError extends Error {
     super(message);
   }
 }
+type Transport = (url: string, init: RequestInit) => Promise<Response>;
+let transport: Transport = (url, init) => fetch(url, init);
+/** The static demo answers requests in the page instead of over the network. */
+export function setTransport(next: Transport) {
+  transport = next;
+}
 export async function api<T>(path: string, method = 'GET', body?: unknown, signal?: AbortSignal): Promise<T> {
-  const response = await fetch(`/api${path}`, {
+  const response = await transport(`/api${path}`, {
     method,
     signal,
     credentials: 'same-origin',

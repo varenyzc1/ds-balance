@@ -1,10 +1,12 @@
 /**
  * In-browser stand-in for the DS Balance server, used only by the static GitHub Pages demo.
  * It answers the same /api routes with generated sample data, so the real admin app and user portal
- * run unchanged. Nothing leaves the browser: no DeepSeek, no Feishu, no server.
+ * run unchanged. It is plugged into api.ts directly rather than by replacing window.fetch, which
+ * browser extensions also patch. Nothing leaves the browser: no DeepSeek, no Feishu, no server.
  * Edits (keys, budgets, owners, settings…) are kept in localStorage so they carry across both apps.
  */
 import { keyFingerprint, officialKeyMask } from '@ds-balance/shared';
+import { setTransport } from '../src/api';
 import type {
   AccessToken,
   Account,
@@ -1141,7 +1143,7 @@ route('POST', '/portal/notifier/test', ({ body }) => {
   return { ok: true };
 });
 
-// ---------- fetch interception ----------
+// ---------- transport ----------
 const json = (status: number, data: unknown) =>
   new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
 const pause = (ms: number, signal?: AbortSignal | null) =>
@@ -1152,21 +1154,18 @@ const pause = (ms: number, signal?: AbortSignal | null) =>
       reject(new DOMException('Aborted', 'AbortError'));
     });
   });
-const realFetch = window.fetch.bind(window);
-window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
-  const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
-  if (url.origin !== window.location.origin || !url.pathname.startsWith('/api/'))
-    return realFetch(input, init);
-  const method = (init?.method || (input instanceof Request ? input.method : 'GET')).toUpperCase();
-  const path = url.pathname.slice(4);
+setTransport(async (input, init) => {
+  const url = new URL(input, window.location.origin);
+  const method = (init.method || 'GET').toUpperCase();
+  const path = url.pathname.replace(/^\/api/, '');
   let body: Body = {};
   try {
-    body = typeof init?.body === 'string' ? (JSON.parse(init.body) as Body) : {};
+    body = typeof init.body === 'string' ? (JSON.parse(init.body) as Body) : {};
   } catch {
     return json(400, { error: '请求格式不正确' });
   }
   // A little latency, so loading states look like they do against a real server.
-  await pause(path === '/portal/lookup' || path.startsWith('/admin/accounts/') ? 450 : 160, init?.signal);
+  await pause(path === '/portal/lookup' || path.startsWith('/admin/accounts/') ? 450 : 160, init.signal);
   for (const [m, pattern, handler] of routes) {
     const match = m === method && pattern.exec(path);
     if (!match) continue;
@@ -1181,4 +1180,4 @@ window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     }
   }
   return json(404, { error: '接口不存在' });
-};
+});
