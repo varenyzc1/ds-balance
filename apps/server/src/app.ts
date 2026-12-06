@@ -66,6 +66,7 @@ import {
   sendTestNotification,
   sendDailyReport,
   checkAdminAlerts,
+  sendAuthAlertSample,
 } from './notifications.js';
 import type {
   AccessToken,
@@ -940,6 +941,7 @@ export function createApp() {
         anomalyEnabled: z.boolean().optional(),
         anomalyMultiplier: z.number().finite().min(1.5).max(100).optional(),
         anomalyMinCost: z.number().finite().min(0).max(1_000_000).optional(),
+        authAlertEnabled: z.boolean().optional(),
       })
       .parse(req.body);
     res.json(updateNotifications(input));
@@ -957,6 +959,10 @@ export function createApp() {
   });
   api.post('/admin/notifications/test', async (_req, res) => {
     await sendTestNotification();
+    res.json({ ok: true });
+  });
+  api.post('/admin/notifications/auth-sample', async (_req, res) => {
+    await sendAuthAlertSample();
     res.json({ ok: true });
   });
   api.post('/admin/notifications/daily', async (_req, res) => {

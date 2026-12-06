@@ -36,6 +36,7 @@ import {
 import { Select } from './select';
 import { ThemePicker } from './theme';
 import './styles.css';
+import { TimeInput } from './pickers';
 
 const STORAGE = 'ds-balance.portal.keys';
 const MAX_KEYS = 20;
@@ -894,7 +895,12 @@ function FeishuPanel({ keyHashes, found }: { keyHashes: string[]; found: PortalK
           </label>
           <label>
             发送时间（北京时间）
-            <input name="dailyTime" type="time" required defaultValue={config?.dailyTime ?? '09:00'} />
+            <TimeInput
+              name="dailyTime"
+              ariaLabel="发送时间（北京时间）"
+              required
+              defaultValue={config?.dailyTime ?? '09:00'}
+            />
           </label>
           <ErrorBox error={error} />
           <div className="form-actions">

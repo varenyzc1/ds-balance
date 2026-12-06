@@ -338,3 +338,52 @@ test('admins see budget forecasts and history, and configure usage-anomaly alert
   await expect(page.getByLabel(/^最低金额/)).toHaveValue('8');
   expect(errors).toEqual([]);
 });
+
+test('date and time pickers are self-drawn, and the expired-login alert has its own switch', async ({
+  page,
+}) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await login(page, 'admin', 'DemoAdmin2026!');
+
+  // 记账起始日期: a calendar instead of the browser's date input; days after today are disabled.
+  await page.goto('/admin/accounts');
+  await page.getByRole('button', { name: '接入账号' }).click();
+  const dialog = page.getByRole('dialog', { name: '接入官方账号' });
+  await expect(dialog.locator('input[type="date"], input[type="time"], select')).toHaveCount(0);
+  const date = dialog.getByRole('button', { name: '记账起始日期' });
+  await expect(date).toHaveText(/^\d{4}年\d{1,2}月\d{1,2}日$/);
+  await date.click();
+  const calendar = page.getByRole('dialog', { name: '选择日期' });
+  await expect(calendar.locator('.ds-cal-days button.selected')).toHaveCount(1);
+  await expect(calendar.getByRole('button', { name: '下个月' })).toBeDisabled();
+  await calendar.getByRole('button', { name: '上个月' }).click();
+  await calendar.locator('.ds-cal-days button').first().click();
+  await expect(calendar).toHaveCount(0);
+  await expect(date).toHaveText(/^\d{4}年\d{1,2}月1日$/);
+  await expect(dialog.locator('input[name="trackingFrom"]')).toHaveValue(/^\d{4}-\d{2}-01$/);
+  await dialog.getByRole('button', { name: '取消' }).click();
+
+  // 发送时间: hour and minute columns.
+  await page.goto('/admin/notifications');
+  await expect(page.locator('input[type="time"]')).toHaveCount(0);
+  const time = page.getByRole('button', { name: '发送时间' });
+  await time.click();
+  const clock = page.getByRole('dialog', { name: '选择时间' });
+  await clock.getByLabel('时').getByRole('button', { name: '18' }).click();
+  await clock.getByLabel('分').getByRole('button', { name: '30' }).click();
+  await expect(clock).toHaveCount(0);
+  await expect(time).toHaveText('18:30');
+
+  const authAlert = page.getByLabel(/官方登录失效提醒/);
+  await expect(authAlert).toBeVisible();
+  await page.getByRole('button', { name: '保存设置' }).click();
+  await expect(page.getByText('通知设置已保存')).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('button', { name: '发送时间' })).toHaveText('18:30');
+  // Without a Feishu app the sample is refused with a hint, not sent.
+  await page.getByRole('button', { name: '发送登录失效示例' }).click();
+  await expect(page.getByText('请先填写 App ID、App Secret 并选择接收群')).toBeVisible();
+  expect(errors).toEqual([]);
+});

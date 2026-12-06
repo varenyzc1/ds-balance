@@ -418,7 +418,7 @@ test('full API workflow preserves scoped access, exact accounting, secret protec
     const kinds = (await admin.get('/api/admin/notifications/logs')).body.map(
       (l: { kind: string }) => l.kind,
     );
-    assert.ok(kinds.includes('sync_error'));
+    assert.ok(kinds.includes('sync_error') || kinds.includes('auth_expired'));
     assert.equal((await admin.get('/api/admin/notifications')).body.lastDailyDate, today);
     await schedulerTick(new Date(now.getTime() + 60000));
     assert.equal(sent, 5);
@@ -1031,7 +1031,8 @@ test('a failing official account is reported to the admin group once per 12 hour
   await notifySyncFailure(account, 'DeepSeek 凭据无效或过期；平台接口需要 userToken', 'auth');
   assert.equal(sent, before + 1);
   assert.equal(lastCard!.header.template, 'red');
-  assert.match(JSON.stringify(lastCard), /Token 可能已过期/);
+  assert.match(JSON.stringify(lastCard), /Token 已过期或被 DeepSeek 拒绝/);
+  assert.match(JSON.stringify(lastCard), /用当前登录更新 Token/);
   await notifySyncFailure(account, 'DeepSeek 凭据无效或过期；平台接口需要 userToken', 'auth');
   assert.equal(sent, before + 1, 'repeated failures within 12 hours are not re-sent');
   // A different kind of failure is reported at once: here the interface changed after a new login.
@@ -1050,6 +1051,30 @@ test('a failing official account is reported to the admin group once per 12 hour
   assert.equal(sent, before + 4);
   assert.match(lastCard!.header.title.content, /暂时无法连接/);
   await notifySyncRecovered(account);
+
+  // 官方登录失效提醒 has its own switch: off, an expired login is not sent while other failures still are.
+  const { getSetting, setSetting } = await import('./db.js');
+  const saved = getSetting<Record<string, unknown>>('notifications', {});
+  const current = (await admin.get('/api/admin/notifications').expect(200)).body;
+  assert.equal(current.authAlertEnabled, current.enabled, 'until set, it follows 启用告警');
+  setSetting('notifications', { ...saved, authAlertEnabled: false });
+  const quiet = sent;
+  await notifySyncFailure(account, 'DeepSeek 凭据无效或过期；平台接口需要 userToken', 'auth');
+  assert.equal(sent, quiet);
+  await notifySyncRecovered(account);
+  // On while 启用告警 (low balance) is off: an expired login is still reported.
+  setSetting('notifications', { ...saved, enabled: false, authAlertEnabled: true });
+  await notifySyncFailure(account, 'DeepSeek 凭据无效或过期；平台接口需要 userToken', 'auth');
+  assert.equal(sent, quiet + 1);
+  assert.match(lastCard!.header.title.content, /官方登录已失效/);
+  await notifySyncFailure(account, 'DeepSeek 接口 HTTP 500', 'network');
+  assert.equal(sent, quiet + 1, 'other failures follow 启用告警');
+  await notifySyncRecovered(account);
+  // 「发送示例」 sends the same card, marked as a sample.
+  await admin.post('/api/admin/notifications/auth-sample').set('X-CSRF-Token', adminCsrf).expect(200);
+  assert.match(lastCard!.header.title.content, /官方登录已失效 · .+（示例）/);
+  assert.match(JSON.stringify(lastCard), /这是一条示例消息/);
+  setSetting('notifications', saved);
 });
 
 test('previous-period windows compare months with months and other ranges with the days before', async () => {

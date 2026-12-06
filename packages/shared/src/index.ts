@@ -246,6 +246,8 @@ export interface NotificationSettings {
   anomalyMultiplier: number;
   /** Spending below this (in the key's currency) never counts as an anomaly. */
   anomalyMinCost: number;
+  /** Alert when an official account's login token stops working (its own switch). */
+  authAlertEnabled: boolean;
   lastDailyDate: string | null;
   lastNotificationAt: string | null;
   lastError: string | null;

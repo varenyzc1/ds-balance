@@ -31,6 +31,8 @@ export interface StoredNotifications {
   anomalyEnabled: boolean;
   anomalyMultiplier: number;
   anomalyMinCost: number;
+  /** 官方登录失效提醒; null = never set, follows enabled (how it worked before it had its own switch). */
+  authAlertEnabled: boolean | null;
   lastDailyDate: string | null;
   lastNotificationAt: string | null;
   lastError: string | null;
@@ -48,6 +50,7 @@ const defaults: StoredNotifications = {
   anomalyEnabled: false,
   anomalyMultiplier: 3,
   anomalyMinCost: 5,
+  authAlertEnabled: null,
   lastDailyDate: null,
   lastNotificationAt: null,
   lastError: null,
@@ -69,14 +72,15 @@ export const storedNotifications = (): StoredNotifications => {
     anomalyEnabled: merged.anomalyEnabled === true,
     anomalyMultiplier: merged.anomalyMultiplier,
     anomalyMinCost: merged.anomalyMinCost,
+    authAlertEnabled: typeof merged.authAlertEnabled === 'boolean' ? merged.authAlertEnabled : null,
     lastDailyDate: merged.lastDailyDate,
     lastNotificationAt: merged.lastNotificationAt,
     lastError: merged.lastError,
   };
 };
 export function publicNotifications(): NotificationSettings {
-  const { appSecret, ...settings } = storedNotifications();
-  return { ...settings, hasAppSecret: !!appSecret };
+  const { appSecret, authAlertEnabled, ...settings } = storedNotifications();
+  return { ...settings, authAlertEnabled: authAlertEnabled ?? settings.enabled, hasAppSecret: !!appSecret };
 }
 const BASE: Record<FeishuDomain, string> = {
   feishu: 'https://open.feishu.cn',
@@ -236,6 +240,7 @@ export function updateNotifications(input: {
   anomalyEnabled?: boolean;
   anomalyMultiplier?: number;
   anomalyMinCost?: number;
+  authAlertEnabled?: boolean;
 }): NotificationSettings {
   const previous = storedNotifications();
   const domain = input.domain ?? previous.domain;
@@ -246,7 +251,8 @@ export function updateNotifications(input: {
   // Changing the app or domain without a new secret would pair the old secret with another app.
   const appChanged = appId !== previous.appId || domain !== previous.domain;
   const appSecret = input.appSecret ? encrypt(input.appSecret.trim()) : appChanged ? '' : previous.appSecret;
-  if ((input.enabled || input.dailyEnabled) && (!appId || !appSecret || !chatId))
+  const authAlertEnabled = input.authAlertEnabled ?? previous.authAlertEnabled ?? input.enabled;
+  if ((input.enabled || input.dailyEnabled || authAlertEnabled) && (!appId || !appSecret || !chatId))
     throw new AppError(400, '启用通知前请填写 App ID、App Secret 并选择接收群');
   try {
     new Intl.DateTimeFormat('en', { timeZone: input.timezone }).format();
@@ -270,6 +276,7 @@ export function updateNotifications(input: {
     anomalyEnabled: input.anomalyEnabled ?? previous.anomalyEnabled,
     anomalyMultiplier: input.anomalyMultiplier ?? previous.anomalyMultiplier,
     anomalyMinCost: input.anomalyMinCost ?? previous.anomalyMinCost,
+    authAlertEnabled,
   };
   setSetting('notifications', next);
   return publicNotifications();
@@ -348,7 +355,8 @@ const syncFailureCards: Record<SyncErrorKind, { title: string; template: 'red' |
     auth: {
       title: '⚠️ 官方登录已失效',
       template: 'red',
-      intro: '官方登录 Token 可能已过期或被拒绝。请在管理端「官方账号」编辑该账号，重新登录后保存。',
+      intro:
+        '官方登录 Token 已过期或被 DeepSeek 拒绝，余额和用量停止更新。处理方法任选其一：在浏览器登录 DeepSeek 开放平台，用 DS Balance 助手插件点「用当前登录更新 Token」；或在管理端「官方账号」编辑该账号，重新登录后保存。',
     },
     schema: {
       title: '🧩 DeepSeek 接口可能已调整',
@@ -368,10 +376,58 @@ const syncFailureCards: Record<SyncErrorKind, { title: string; template: 'red' |
       intro: '无法从 DeepSeek 拉取最新余额和用量，成员看到的仍是上次同步的数据。',
     },
   };
+/** Whether the Feishu app is fully configured. */
+function feishuReady(settings = storedNotifications()): boolean {
+  return !!settings.appId && !!settings.appSecret && !!settings.chatId;
+}
 /** Whether admin alerts are switched on and the Feishu app is fully configured. */
 function alertsReady(): boolean {
   const settings = storedNotifications();
-  return settings.enabled && !!settings.appId && !!settings.appSecret && !!settings.chatId;
+  return settings.enabled && feishuReady(settings);
+}
+/** 官方登录失效提醒 has its own switch; until it is set it follows 「启用告警」. */
+function authAlertsReady(): boolean {
+  const settings = storedNotifications();
+  return (settings.authAlertEnabled ?? settings.enabled) && feishuReady(settings);
+}
+function syncFailureCard(
+  account: { name: string },
+  message: string,
+  kind: SyncErrorKind,
+  sample = false,
+): CardSpec {
+  const card = syncFailureCards[kind];
+  const link = pageUrl('admin');
+  return {
+    title: `${card.title} · ${account.name}${sample ? '（示例）' : ''}`,
+    template: card.template,
+    intro: card.intro,
+    stats: [
+      { label: '官方账号', value: `**${cardMd(account.name)}**` },
+      { label: '错误', value: color(cardMd(message.slice(0, 200)), 'red') },
+    ],
+    notes: [
+      sample
+        ? '这是一条示例消息：官方登录真的失效时，会发出这样的提醒。'
+        : '同一账号同类错误 12 小时内不重复提醒；恢复同步后会再通知一次。',
+    ],
+    ...(link ? { link: { text: '处理官方账号', url: link.replace(/overview$/, 'accounts') } } : {}),
+  };
+}
+/** 「发送示例」 for 官方登录失效提醒, with the first account's name. */
+export async function sendAuthAlertSample(): Promise<void> {
+  if (!feishuReady()) throw new AppError(400, '请先填写 App ID、App Secret 并选择接收群');
+  const account = db.prepare('SELECT name FROM accounts ORDER BY created_at LIMIT 1').get() as
+    { name: string } | undefined;
+  await sendNotification(
+    'auth_sample',
+    syncFailureCard(
+      account ?? { name: '示例账号' },
+      'DeepSeek 凭据无效或过期；平台接口需要 userToken',
+      'auth',
+      true,
+    ),
+  );
 }
 /**
  * Tells the admin group that an official account stopped syncing (usually an expired login token).
@@ -382,33 +438,25 @@ export async function notifySyncFailure(
   message: string,
   kind: SyncErrorKind = 'other',
 ): Promise<void> {
-  if (!alertsReady()) return;
+  if (!(kind === 'auth' ? authAlertsReady() : alertsReady())) return;
   const state = syncAlertState();
   const last = state[account.id];
   // A different kind of failure (e.g. token renewed but the interface changed) is news: report it at once.
   if (last && last.kind === kind && Date.now() - Date.parse(last.at) < SYNC_ALERT_INTERVAL) return;
   setSetting('sync_alerts', { ...state, [account.id]: { at: new Date().toISOString(), kind } });
-  const card = syncFailureCards[kind];
-  const link = pageUrl('admin');
-  await sendNotification(kind === 'schema' ? 'upstream_changed' : 'sync_error', {
-    title: `${card.title} · ${account.name}`,
-    template: card.template,
-    intro: card.intro,
-    stats: [
-      { label: '官方账号', value: `**${cardMd(account.name)}**` },
-      { label: '错误', value: color(cardMd(message.slice(0, 200)), 'red') },
-    ],
-    notes: ['同一账号同类错误 12 小时内不重复提醒；恢复同步后会再通知一次。'],
-    ...(link ? { link: { text: '处理官方账号', url: link.replace(/overview$/, 'accounts') } } : {}),
-  }).catch(() => {});
+  await sendNotification(
+    kind === 'schema' ? 'upstream_changed' : kind === 'auth' ? 'auth_expired' : 'sync_error',
+    syncFailureCard(account, message, kind),
+  ).catch(() => {});
 }
 /** Clears the failure state and announces recovery if a failure had been reported. Never throws. */
 export async function notifySyncRecovered(account: { id: string; name: string }): Promise<void> {
   const state = syncAlertState();
-  if (!state[account.id]) return;
+  const reported = state[account.id];
+  if (!reported) return;
   const { [account.id]: _reported, ...rest } = state;
   setSetting('sync_alerts', rest);
-  if (!alertsReady()) return;
+  if (!(reported.kind === 'auth' ? authAlertsReady() : alertsReady())) return;
   await sendNotification('sync_ok', {
     title: `✅ 官方账号已恢复同步 · ${account.name}`,
     template: 'green',

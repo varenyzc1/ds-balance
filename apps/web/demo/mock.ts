@@ -262,6 +262,7 @@ function seed(): State {
       anomalyEnabled: true,
       anomalyMultiplier: 3,
       anomalyMinCost: 5,
+      authAlertEnabled: true,
       lastDailyDate: addDays(today(), -1),
       lastNotificationAt: isoAgo(60 * 3),
       lastError: null,
@@ -1022,6 +1023,10 @@ route('PUT', '/admin/notifications', ({ body }) => {
 route('POST', '/admin/notifications/chats', () => demoChats);
 route('POST', '/admin/notifications/test', () => {
   logNotification('test', '测试消息（演示环境只记录，不会真的发到飞书）');
+  return { ok: true };
+});
+route('POST', '/admin/notifications/auth-sample', () => {
+  logNotification('auth_sample', '官方登录失效示例（演示环境只记录，不会真的发到飞书）');
   return { ok: true };
 });
 route('POST', '/admin/notifications/daily', () => {

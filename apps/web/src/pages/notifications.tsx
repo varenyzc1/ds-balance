@@ -6,6 +6,7 @@ import { api, dateTime } from '../api';
 import { Empty, ErrorBox, Loading, useApp } from '../ui';
 import { Select } from '../select';
 import { useResource, PageHeader, Retry, Status, useMutation } from './common';
+import { TimeInput } from '../pickers';
 type NotificationInput = {
   enabled: boolean;
   domain: 'feishu' | 'lark';
@@ -19,6 +20,7 @@ type NotificationInput = {
   anomalyEnabled: boolean;
   anomalyMultiplier: number;
   anomalyMinCost: number;
+  authAlertEnabled: boolean;
 };
 function FeishuSettings({
   value,
@@ -37,6 +39,21 @@ function FeishuSettings({
   const [chats, setChats] = useState<FeishuChat[] | null>(null);
   const [chatsError, setChatsError] = useState('');
   const [loadingChats, setLoadingChats] = useState(false);
+  const [sample, setSample] = useState<'idle' | 'sending' | 'sent'>('idle');
+  const [sampleError, setSampleError] = useState('');
+  const { notify } = useApp();
+  async function sendSample() {
+    setSample('sending');
+    setSampleError('');
+    try {
+      await api('/admin/notifications/auth-sample', 'POST');
+      setSample('sent');
+      notify('示例已发送，请到飞书群查看');
+    } catch (e) {
+      setSample('idle');
+      setSampleError((e as Error).message);
+    }
+  }
   const fields = () => {
     const f = new FormData(form.current!);
     return {
@@ -85,18 +102,34 @@ function FeishuSettings({
             anomalyEnabled: f.get('anomalyEnabled') === 'on',
             anomalyMultiplier: Number(f.get('anomalyMultiplier')),
             anomalyMinCost: Number(f.get('anomalyMinCost')),
+            authAlertEnabled: f.get('authAlertEnabled') === 'on',
           });
         }}
       >
         <label className="switch-row">
           <span>
             <strong>启用告警</strong>
-            <small>
-              Key 剩余预算低于阈值时推送；官方账号同步失败时也会提醒，并区分登录过期和官方接口变更
-            </small>
+            <small>Key 剩余预算低于阈值时推送；官方接口变更、网络长时间不通导致同步失败时也会提醒</small>
           </span>
           <input type="checkbox" name="enabled" defaultChecked={value.enabled} />
         </label>
+        <label className="switch-row">
+          <span>
+            <strong>官方登录失效提醒</strong>
+            <small>
+              官方登录 Token 过期或被 DeepSeek 拒绝、余额和用量停止更新时推送，同一账号 12
+              小时内最多一次，恢复后再通知一次
+            </small>
+          </span>
+          <input type="checkbox" name="authAlertEnabled" defaultChecked={value.authAlertEnabled} />
+        </label>
+        <div className="inline-actions">
+          <button type="button" onClick={() => void sendSample()} disabled={sample === 'sending'}>
+            {sample === 'sending' ? '发送中…' : sample === 'sent' ? '已发送，再发一次' : '发送登录失效示例'}
+          </button>
+          <small className="muted">用已保存的飞书配置发一张示例卡片，看看提醒长什么样</small>
+        </div>
+        <ErrorBox error={sampleError} />
         <p className="muted small">
           在飞书开放平台创建企业自建应用，启用「机器人」能力，开通 im:message:send_as_bot 与 im:chat:readonly
           权限并发布版本，然后把机器人拉进接收通知的群。
@@ -180,7 +213,7 @@ function FeishuSettings({
         <div className="form-grid">
           <label>
             发送时间
-            <input name="dailyTime" type="time" required defaultValue={value.dailyTime} />
+            <TimeInput name="dailyTime" ariaLabel="发送时间" required defaultValue={value.dailyTime} />
           </label>
           <label>
             时区
@@ -262,7 +295,7 @@ export function NotificationsPage() {
     <>
       <PageHeader
         title="告警与日报"
-        subtitle="通过飞书自建应用的机器人推送低余额和用量异常告警，并每日自动发送消费报告。"
+        subtitle="通过飞书自建应用的机器人推送低余额、用量异常和官方登录失效告警，并每日自动发送消费报告。"
       />
       <Retry error={resource.error} reload={resource.reload} />
       {resource.loading && !resource.data ? (
@@ -279,7 +312,8 @@ export function NotificationsPage() {
                 resource.data.dailyTime +
                 String(resource.data.anomalyEnabled) +
                 resource.data.anomalyMultiplier +
-                resource.data.anomalyMinCost
+                resource.data.anomalyMinCost +
+                String(resource.data.authAlertEnabled)
               }
               value={resource.data}
               busy={mutation.busy}
@@ -361,6 +395,8 @@ export function NotificationsPage() {
                           alert: '低余额告警',
                           balance: '低余额告警',
                           sync_error: '官方同步失败',
+                          auth_expired: '官方登录失效',
+                          auth_sample: '官方登录失效（示例）',
                           upstream_changed: '官方接口变更',
                           anomaly: '用量异常',
                           sync_ok: '官方同步恢复',

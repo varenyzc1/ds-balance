@@ -325,10 +325,30 @@ test('the extension shows and edits budgets on the official API keys page', asyn
   const editor = page.getByRole('dialog').filter({ hasText: '管理 Key · 日常编程' });
   await expect(editor).toBeVisible();
   await editor.getByLabel(/^预算/).fill('350');
+  const ownerPick = editor.getByRole('button', { name: '归属人' });
+  const ownerBefore = (await ownerPick.textContent())!.trim();
+  await ownerPick.click();
+  const owners = page.getByRole('listbox', { name: '归属人' });
+  await expect(owners.getByRole('option', { selected: true })).toHaveText(ownerBefore);
+  const otherOwner = owners.getByRole('option').filter({ hasNotText: ownerBefore }).last();
+  const ownerAfter = (await otherOwner.textContent())!.trim();
+  await otherOwner.click();
+  await expect(owners).toHaveCount(0);
+  await expect(ownerPick).toHaveText(ownerAfter);
   await editor.getByLabel('调整说明').fill('插件里追加');
   await editor.getByRole('button', { name: '保存', exact: true }).click();
   await expect(editor).toHaveCount(0);
   await expect(panel.locator('.notice.ok')).toContainText('已保存「日常编程」');
+  // The owner was saved: the editor opens on it next time; put the old one back.
+  await badgeOf('demo-0').click();
+  await expect(editor.getByRole('button', { name: '归属人' })).toHaveText(ownerAfter);
+  await editor.getByRole('button', { name: '归属人' }).click();
+  await page
+    .getByRole('listbox', { name: '归属人' })
+    .getByRole('option', { name: ownerBefore, exact: true })
+    .click();
+  await editor.getByRole('button', { name: '保存', exact: true }).click();
+  await expect(editor).toHaveCount(0);
 
   // Register the key DS Balance did not know yet.
   await badgeOf('new-official-key').click();
@@ -428,7 +448,15 @@ test('when the login cannot be recognised, the admin picks the account and badge
   await expect(panel.locator('.diag')).toContainText('官网 Key 列表：读取失败（HTTP 500）');
   await expect(page.locator('dsb-key-badge')).toHaveCount(0);
 
-  await panel.getByLabel('选择 DS Balance 账号').selectOption({ label: 'DeepSeek 主账号' });
+  // A self-drawn dropdown: keyboard opens it, the list is a listbox outside the panel's scroll area.
+  await panel.getByRole('button', { name: '选择 DS Balance 账号' }).click();
+  const accounts = page.getByRole('listbox', { name: '选择 DS Balance 账号' });
+  await expect(accounts.getByRole('option')).toHaveCount(2);
+  await page.keyboard.press('Escape');
+  await expect(accounts).toHaveCount(0);
+  await panel.getByRole('button', { name: '选择 DS Balance 账号' }).press('ArrowDown');
+  await accounts.getByRole('option', { name: 'DeepSeek 主账号' }).click();
+  await expect(panel.getByRole('button', { name: '选择 DS Balance 账号' })).toHaveText('DeepSeek 主账号');
   await panel.getByRole('button', { name: '按这个账号显示' }).click();
   await expect(panel).toContainText('这是你手动选择的账号');
   await expect(panel.locator('.keys li').filter({ hasText: '日常编程' })).toHaveCount(1);

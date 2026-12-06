@@ -17,7 +17,13 @@ export interface SelectOption {
   disabled?: boolean;
 }
 
-function usePopoverPosition(anchor: React.RefObject<HTMLElement | null>, open: boolean) {
+/** Fixed position under (or above) the anchor; at least minWidth wide, at most maxHeight tall. */
+export function usePopoverPosition(
+  anchor: React.RefObject<HTMLElement | null>,
+  open: boolean,
+  minWidth = 0,
+  maxHeight = 300,
+) {
   const [style, setStyle] = useState<React.CSSProperties>();
   const update = useCallback(() => {
     const el = anchor.current;
@@ -25,15 +31,16 @@ function usePopoverPosition(anchor: React.RefObject<HTMLElement | null>, open: b
     const rect = el.getBoundingClientRect();
     const below = window.innerHeight - rect.bottom - 12;
     const above = rect.top - 12;
-    const placeAbove = below < 180 && above > below;
+    const placeAbove = below < Math.min(maxHeight, 180) && above > below;
+    const width = Math.max(rect.width, minWidth);
     setStyle({
       position: 'fixed',
-      left: Math.max(8, Math.min(rect.left, window.innerWidth - rect.width - 8)),
-      width: rect.width,
-      maxHeight: Math.max(0, Math.min(300, placeAbove ? above : below)),
+      left: Math.max(8, Math.min(rect.left, window.innerWidth - width - 8)),
+      width,
+      maxHeight: Math.max(0, Math.min(maxHeight, placeAbove ? above : below)),
       ...(placeAbove ? { bottom: window.innerHeight - rect.top + 6 } : { top: rect.bottom + 6 }),
     });
-  }, [anchor]);
+  }, [anchor, minWidth, maxHeight]);
   useLayoutEffect(() => {
     if (!open) {
       setStyle(undefined);
@@ -50,7 +57,11 @@ function usePopoverPosition(anchor: React.RefObject<HTMLElement | null>, open: b
   return style;
 }
 
-function useOutsideClose(refs: React.RefObject<HTMLElement | null>[], open: boolean, close: () => void) {
+export function useOutsideClose(
+  refs: React.RefObject<HTMLElement | null>[],
+  open: boolean,
+  close: () => void,
+) {
   useEffect(() => {
     if (!open) return;
     const onDown = (event: MouseEvent) => {

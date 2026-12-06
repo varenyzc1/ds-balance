@@ -266,6 +266,152 @@ const unregistered = () => {
   return state.officialKeys.filter((k) => !known.has(k.name));
 };
 
+/* ---------- a self-drawn select: the list is fixed to the viewport so panels and dialogs never clip it ---------- */
+function icon(d: string, size = 16): SVGSVGElement {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('width', String(size));
+  svg.setAttribute('height', String(size));
+  svg.setAttribute('fill', 'none');
+  svg.setAttribute('stroke', 'currentColor');
+  svg.setAttribute('stroke-width', '2');
+  svg.setAttribute('stroke-linecap', 'round');
+  svg.setAttribute('stroke-linejoin', 'round');
+  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  path.setAttribute('d', d);
+  svg.append(path);
+  return svg;
+}
+const CHEVRON = 'm6 9 6 6 6-6';
+const CHECK = 'M20 6 9 17l-5-5';
+interface Dropdown {
+  el: HTMLElement;
+  readonly value: string;
+}
+function dropdown(options: { value: string; label: string }[], initial: string, ariaLabel: string): Dropdown {
+  let value = options.some((o) => o.value === initial) ? initial : (options[0]?.value ?? '');
+  let list: HTMLUListElement | null = null;
+  let active = 0;
+  const label = h('span', {});
+  const trigger = h(
+    'button',
+    {
+      type: 'button',
+      className: 'dd-trigger',
+      'aria-label': ariaLabel,
+      'aria-haspopup': 'listbox',
+      'aria-expanded': 'false',
+    },
+    label,
+    icon(CHEVRON),
+  );
+  const el = h('div', { className: 'dd' }, trigger);
+  const show = () => (label.textContent = options.find((o) => o.value === value)?.label ?? '请选择');
+  show();
+  const outside = (event: Event) => {
+    const path = event.composedPath();
+    if (!path.includes(trigger) && (!list || !path.includes(list))) close();
+  };
+  const onScroll = (event: Event) => {
+    if (list && !event.composedPath().includes(list)) close();
+  };
+  function close() {
+    list?.remove();
+    list = null;
+    trigger.setAttribute('aria-expanded', 'false');
+    el.classList.remove('open');
+    document.removeEventListener('mousedown', outside, true);
+    window.removeEventListener('scroll', onScroll, true);
+    window.removeEventListener('resize', close);
+  }
+  function mark() {
+    list?.querySelectorAll('li').forEach((li, i) => li.classList.toggle('active', i === active));
+    list?.querySelector('li.active')?.scrollIntoView({ block: 'nearest' });
+  }
+  function pick(next: string) {
+    value = next;
+    show();
+    close();
+    trigger.focus();
+    el.dispatchEvent(new Event('change'));
+  }
+  function open() {
+    active = Math.max(
+      0,
+      options.findIndex((o) => o.value === value),
+    );
+    list = h(
+      'ul',
+      { className: 'dd-list', role: 'listbox', 'aria-label': ariaLabel },
+      ...options.map((o, i) =>
+        h(
+          'li',
+          {
+            role: 'option',
+            'aria-selected': String(o.value === value),
+            className: o.value === value ? 'selected' : '',
+            onMousedown: (e: Event) => e.preventDefault(),
+            onClick: () => pick(o.value),
+            onMouseenter: () => {
+              active = i;
+              mark();
+            },
+          },
+          h('span', {}, o.label),
+          o.value === value ? icon(CHECK, 15) : null,
+        ),
+      ),
+    );
+    const rect = trigger.getBoundingClientRect();
+    const below = window.innerHeight - rect.bottom - 12;
+    const above = rect.top - 12;
+    const up = below < 180 && above > below;
+    list.style.cssText = [
+      `left: ${Math.max(8, Math.min(rect.left, window.innerWidth - rect.width - 8))}px`,
+      `width: ${rect.width}px`,
+      `max-height: ${Math.min(280, up ? above : below)}px`,
+      up ? `bottom: ${window.innerHeight - rect.top + 6}px` : `top: ${rect.bottom + 6}px`,
+    ].join('; ');
+    root.append(list);
+    mark();
+    trigger.setAttribute('aria-expanded', 'true');
+    el.classList.add('open');
+    document.addEventListener('mousedown', outside, true);
+    window.addEventListener('scroll', onScroll, true);
+    window.addEventListener('resize', close);
+  }
+  trigger.addEventListener('click', () => (list ? close() : open()));
+  trigger.addEventListener('keydown', (event) => {
+    const key = event.key;
+    if (!list) {
+      if (['ArrowDown', 'ArrowUp', 'Enter', ' '].includes(key)) {
+        event.preventDefault();
+        open();
+      }
+      return;
+    }
+    if (key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      close();
+    } else if (key === 'Tab') close();
+    else if (key === 'ArrowDown' || key === 'ArrowUp') {
+      event.preventDefault();
+      active = (active + (key === 'ArrowDown' ? 1 : -1) + options.length) % options.length;
+      mark();
+    } else if (key === 'Enter' || key === ' ') {
+      event.preventDefault();
+      if (options[active]) pick(options[active]!.value);
+    }
+  });
+  return {
+    el,
+    get value() {
+      return value;
+    },
+  };
+}
+
 /* ---------- floating panel ---------- */
 const host = h('div', { id: 'ds-balance-extension' });
 host.style.cssText = 'all: initial; position: fixed; z-index: 2147483646; right: 20px; bottom: 20px;';
@@ -362,10 +508,10 @@ function accountSection(): HTMLElement {
       h('p', { className: 'muted' }, '请先登录 DeepSeek 官网，插件会识别当前登录的账号。'),
     );
   if (!a) {
-    const select = h(
-      'select',
-      { 'aria-label': '选择 DS Balance 账号' },
-      ...context.accounts.map((acc) => h('option', { value: acc.id }, acc.name)),
+    const select = dropdown(
+      context.accounts.map((acc) => ({ value: acc.id, label: acc.name })),
+      context.accounts[0]?.id ?? '',
+      '选择 DS Balance 账号',
     );
     return h(
       'section',
@@ -381,7 +527,7 @@ function accountSection(): HTMLElement {
         ? h(
             'div',
             { className: 'stack' },
-            select,
+            select.el,
             h(
               'div',
               { className: 'row' },
@@ -662,13 +808,10 @@ function openEditor(
   officialName.addEventListener('input', () => {
     if (mirrored) name.value = officialName.value;
   });
-  const owner = h(
-    'select',
-    {},
-    h('option', { value: '' }, '不指定'),
-    ...context.owners.map((o) =>
-      h('option', { value: o.id, selected: key?.ownerId === o.id }, o.displayName),
-    ),
+  const owner = dropdown(
+    [{ value: '', label: '不指定' }, ...context.owners.map((o) => ({ value: o.id, label: o.displayName }))],
+    key?.ownerId ?? '',
+    '归属人',
   );
   const budget = h('input', {
     type: 'number',
@@ -736,16 +879,18 @@ function openEditor(
               accountId: a.id,
               officialKeyName: renaming ? newOfficial : official!.name,
             });
-          close();
           const text = key ? `已保存「${body.name}」` : `已登记「${body.name}」`;
           if (renamed) {
             // The official table still holds the old name; reload it, and say so after the reload.
+            close();
             sessionStorage.setItem('dsb-notice', `${text}，官网名称已改为「${newOfficial}」`);
             location.reload();
             return;
           }
           state.notice = { text, tone: 'ok' };
+          // Fresh figures first, so opening the editor again right away shows what was just saved.
           await refresh();
+          close();
         } catch (failure) {
           if (renamed)
             error.textContent = `官网名称已改为「${newOfficial}」，但 DS Balance 没有保存：${(failure as Error).message}。请再点一次保存（不要刷新页面）。`;
@@ -771,7 +916,7 @@ function openEditor(
       ? field('API Key 名称（官网）', officialName, '修改后会同时改掉 DeepSeek 官网上的名称，账本照常保留')
       : null,
     field('显示名称（DS Balance）', name),
-    field('归属人', owner, '新增归属人请到管理端「归属人」页面'),
+    field('归属人', owner.el, '新增归属人请到管理端「归属人」页面'),
     h('div', { className: 'grid' }, field(`预算（${currency}）`, budget), field('低余额阈值', threshold)),
     field(
       '完整 API Key',
@@ -1077,7 +1222,9 @@ function badge(
       onClick: (event: Event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (key) openEditor(key, official);
+        // The figures as they are now, not as they were when this badge was drawn.
+        const current = key ? (state.context?.keys.find((k) => k.id === key.id) ?? key) : null;
+        if (current) openEditor(current, official);
         else if (official) openEditor(null, official);
       },
     },

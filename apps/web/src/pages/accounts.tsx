@@ -6,6 +6,7 @@ import type { Account, OfficialUsageResponse, SyncResult } from '@ds-balance/sha
 import { api, dateTime, money, number } from '../api';
 import { Empty, ErrorBox, Loading, Modal, useApp } from '../ui';
 import { Select } from '../select';
+import { DateInput } from '../pickers';
 import {
   useResource,
   PageHeader,
@@ -480,9 +481,9 @@ function AccountEditor({
         </details>
         <label>
           记账起始日期（北京时间）
-          <input
+          <DateInput
             name="trackingFrom"
-            type="date"
+            ariaLabel="记账起始日期"
             required
             min={earliestTracking()}
             max={todayShanghai()}

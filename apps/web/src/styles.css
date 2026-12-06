@@ -81,6 +81,8 @@
   --divider: #f2f3f7;
   --field-border: #dce0e9;
   --field-hover-border: #c7ccd8;
+  --scrollbar: rgba(0, 0, 0, 0.18);
+  --scrollbar-hover: rgba(0, 0, 0, 0.32);
   --ink: #111;
   --text: #262626;
   --text-secondary: #404045;
@@ -138,6 +140,8 @@
   --divider: #313133;
   --field-border: #43454a;
   --field-hover-border: #61666b;
+  --scrollbar: rgba(255, 255, 255, 0.18);
+  --scrollbar-hover: rgba(255, 255, 255, 0.32);
   --ink: #f9fafb;
   --text: #ebeef2;
   --text-secondary: #cfd3d6;
@@ -3020,4 +3024,173 @@ label.portal-remember {
     padding-left: 16px;
     padding-right: 16px;
   }
+}
+
+.inline-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+/* ---------- scrollbars: thin rounded thumbs on a transparent track, so rounded boxes keep their corners ---------- */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  border: 3px solid transparent;
+  border-radius: 999px;
+  background: var(--scrollbar) padding-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scrollbar-hover) padding-box;
+}
+/* Keep the thumb clear of rounded corners. */
+.modal::-webkit-scrollbar-track,
+.ds-select-list::-webkit-scrollbar-track,
+.ds-picker-pop::-webkit-scrollbar-track {
+  margin: 12px 0;
+}
+@supports not selector(::-webkit-scrollbar) {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: var(--scrollbar) transparent;
+  }
+}
+
+/* ---------- date and time pickers (pickers.tsx) ---------- */
+.ds-picker-pop {
+  z-index: 300;
+  padding: 12px;
+  overflow-y: auto;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--raised);
+  box-shadow: 0 12px 32px var(--shadow-overlay);
+  color: var(--text);
+  font-size: 14px;
+}
+.ds-cal-nav {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 6px;
+}
+.ds-cal-nav strong {
+  font-size: 14px;
+}
+.ds-cal-nav button,
+.ds-cal-foot button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 30px;
+  padding: 4px 8px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+}
+.ds-cal-nav button:hover:not(:disabled),
+.ds-cal-foot button:hover:not(:disabled) {
+  background: var(--hover);
+}
+.ds-cal-nav button:disabled,
+.ds-cal-foot button:disabled {
+  color: var(--text-disabled);
+}
+.ds-cal-week,
+.ds-cal-days {
+  display: grid;
+  grid-template-columns: repeat(7, 1fr);
+  gap: 2px;
+}
+.ds-cal-week span {
+  padding: 6px 0;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+}
+.ds-cal-days button {
+  position: relative;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+}
+.ds-cal-days button:hover:not(:disabled):not(.selected) {
+  background: var(--primary-soft-2);
+}
+.ds-cal-days button:disabled {
+  color: var(--text-disabled);
+}
+.ds-cal-days button.selected {
+  background: var(--primary-action);
+  color: var(--on-accent);
+}
+.ds-cal-days button.today::after {
+  content: '';
+  position: absolute;
+  top: 4px;
+  right: calc(50% - 10px);
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+}
+.ds-cal-foot {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--divider);
+}
+.ds-cal-foot button {
+  color: var(--primary);
+  font-size: 13px;
+}
+.ds-time-pop {
+  padding: 6px;
+}
+.ds-time-cols {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+.ds-time-col {
+  display: grid;
+  align-content: start;
+  gap: 2px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding: 2px;
+}
+.ds-time-col + .ds-time-col {
+  border-left: 1px solid var(--divider);
+  padding-left: 8px;
+}
+.ds-time-col button {
+  min-height: 32px;
+  padding: 4px 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  font-variant-numeric: tabular-nums;
+}
+.ds-time-col button:hover:not(.selected) {
+  background: var(--hover);
+}
+.ds-time-col button.selected {
+  background: var(--primary-action);
+  color: var(--on-accent);
 }
