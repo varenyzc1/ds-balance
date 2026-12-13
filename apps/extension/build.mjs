@@ -28,6 +28,8 @@ cpSync(path.join(here, 'static'), dist, { recursive: true });
 const manifest = JSON.parse(readFileSync(path.join(dist, 'manifest.json'), 'utf8'));
 
 /* Icons: a blue rounded square with a white ring, drawn here so the repo holds no binary files. */
+/** Raw pixels of each icon: what the release hash reads, since deflate output varies with Node's zlib. */
+const iconPixels = new Map();
 function png(size) {
   const rows = [];
   const r = size / 2;
@@ -54,6 +56,7 @@ function png(size) {
     crc.writeUInt32BE(crc32(body));
     return Buffer.concat([length, body, crc]);
   };
+  iconPixels.set(`icon-${size}.png`, Buffer.concat(rows));
   const header = Buffer.alloc(13);
   header.writeUInt32BE(size, 0);
   header.writeUInt32BE(size, 4);
@@ -112,7 +115,8 @@ function zip(files) {
 /*
  * The version shown in chrome://extensions comes from release.json, which also records a hash of what the
  * extension ships (manifest version left out). Changing the extension without raising the version fails
- * the build in CI; `npm run release:extension` raises the patch version and records the new hash.
+ * the build in CI; `npm run release:extension` raises the patch version and records the new hash. Icons
+ * count by their pixels, not their PNG bytes, so the hash is the same on every Node version.
  */
 const releaseFile = path.join(here, 'release.json');
 const release = JSON.parse(readFileSync(releaseFile, 'utf8'));
@@ -124,7 +128,7 @@ for (const name of readdirSync(dist).sort())
     .update(
       name === 'manifest.json'
         ? JSON.stringify({ ...manifest, version: '0' })
-        : readFileSync(path.join(dist, name)),
+        : (iconPixels.get(name) ?? readFileSync(path.join(dist, name))),
     );
 const contentHash = content.digest('hex').slice(0, 16);
 if (process.env.DSB_EXTENSION_RELEASE) {
