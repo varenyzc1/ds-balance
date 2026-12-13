@@ -38,6 +38,20 @@ export function seedDemo(): void {
       'INSERT INTO api_keys (id,account_id,name,official_key_name,key_hash,masked_key,owner_id,budget,alert_threshold,last_sync_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?)',
     );
     const usage = db.prepare('INSERT INTO usage_daily VALUES (?,?,?,?,?,?,?)');
+    const hourly = db.prepare(
+      'INSERT INTO usage_hourly (key_id,date,hour,model,cost,input_tokens,output_tokens,cache_hit_tokens,requests) VALUES (?,?,?,?,?,?,?,?,?)',
+    );
+    // The last week also has its hourly split, so a one-day range charts by hour as after a real sync.
+    const weights = Array.from({ length: 24 }, (_, h) =>
+      h < 8 ? 0.1 : h < 12 ? 1 : h < 14 ? 0.5 : h < 22 ? 1.5 : 0.6,
+    );
+    const shares = weights.map((w) => w / weights.reduce((n, x) => n + x, 0));
+    for (const accountId of accountIds)
+      for (let day = 6; day >= 0; day--)
+        db.prepare('INSERT INTO usage_hourly_days (account_id,date) VALUES (?,?)').run(
+          accountId,
+          addDays(today, -day),
+        );
     ['日常编程', '产品实验', '设计工作流', '团队公共额度'].forEach((name, index) => {
       const id = randomUUID(),
         raw = `sk-demo-key-${index}-for-preview-only`;
@@ -70,6 +84,20 @@ export function seedDemo(): void {
           Math.round(cost * 85000),
           Math.round(cost * 26),
         );
+        if (day <= 6)
+          shares.forEach((share, hour) =>
+            hourly.run(
+              id,
+              addDays(today, -day),
+              hour,
+              'deepseek-chat',
+              money(cost * share),
+              Math.round(cost * share * 190000),
+              Math.round(cost * share * 32000),
+              Math.round(cost * share * 85000),
+              Math.round(cost * share * 26),
+            ),
+          );
       }
     });
     audit('system', 'demo_seed', '演示数据：不连接任何官方账号，通知仅由用户主动测试触发');

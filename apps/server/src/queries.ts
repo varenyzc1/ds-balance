@@ -200,6 +200,31 @@ function previousPeriod(keys: KeyRow[], from: string, to: string, mixed: boolean
     complete: keys.length > 0 && keys.every((key) => key.tracking_from <= window.from),
   };
 }
+function hasHourly(accountIds: string[], date: string): boolean {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS n FROM usage_hourly_days WHERE date=? AND account_id IN (${accountIds.map(() => '?').join(',')})`,
+    )
+    .get(date, ...accountIds) as { n: number };
+  return row.n === accountIds.length;
+}
+function hourlyRows(keys: KeyRow[], date: string) {
+  return db
+    .prepare(
+      `SELECT key_id, hour, model, cost, input_tokens, output_tokens, cache_hit_tokens, requests FROM usage_hourly
+       WHERE date=? AND key_id IN (${keys.map(() => '?').join(',')})`,
+    )
+    .all(date, ...keys.map((k) => k.id)) as {
+    key_id: string;
+    hour: number;
+    model: string;
+    cost: number;
+    input_tokens: number;
+    output_tokens: number;
+    cache_hit_tokens: number;
+    requests: number;
+  }[];
+}
 export function usageForKeys(
   visible: KeyRow[],
   from: string,
@@ -325,11 +350,80 @@ export function usageForKeys(
     }),
     { cost: 0, inputTokens: 0, outputTokens: 0, cacheHitTokens: 0, requests: 0 },
   );
+  // One day, when every account involved has its hourly split for it: chart that day by hour.
+  // Totals, per-key and per-model sums stay on the daily ledger; only the chart series change.
+  const hourly =
+    from === to && keys.length > 0 && hasHourly([...new Set(keys.map((k) => k.account_id))], from);
+  if (hourly) {
+    const hours = hourlyRows(keys, from);
+    const at = (hour: number) => hours.filter((r) => r.hour === hour);
+    const sum = (list: typeof hours, pick: (r: (typeof hours)[number]) => number) =>
+      list.reduce((n, r) => n + pick(r), 0);
+    const parts = (
+      list: typeof hours,
+      id: (r: (typeof hours)[number]) => string,
+      name: (id: string) => string,
+    ) =>
+      [...new Set(list.map(id))]
+        .map((group) => {
+          const own = list.filter((r) => id(r) === group);
+          return {
+            keyId: group,
+            name: name(group),
+            cost: mixed ? 0 : amount(sum(own, (r) => r.cost)),
+            requests: sum(own, (r) => r.requests),
+            tokens: sum(own, (r) => r.input_tokens + r.output_tokens),
+          };
+        })
+        .filter((k) => k.cost > 0 || k.requests > 0)
+        .sort((a, b) => b.cost - a.cost || b.requests - a.requests);
+    const names = new Map(keys.map((k) => [k.id, k.name]));
+    series.splice(
+      0,
+      series.length,
+      ...Array.from({ length: 24 }, (_, hour): UsagePoint => {
+        const own = at(hour);
+        return {
+          date: from,
+          hour,
+          cost: mixed ? 0 : amount(sum(own, (r) => r.cost)),
+          inputTokens: sum(own, (r) => r.input_tokens),
+          outputTokens: sum(own, (r) => r.output_tokens),
+          cacheHitTokens: sum(own, (r) => r.cache_hit_tokens),
+          requests: sum(own, (r) => r.requests),
+          byKey: parts(
+            own,
+            (r) => r.key_id,
+            (id) => names.get(id) ?? id,
+          ),
+          byModel: parts(
+            own,
+            (r) => r.model,
+            (model) => model,
+          ),
+        };
+      }),
+    );
+    for (const m of models)
+      m.series = Array.from({ length: 24 }, (_, hour) => {
+        const own = at(hour).filter((r) => r.model === m.model);
+        return {
+          date: from,
+          hour,
+          cost: mixed ? 0 : amount(sum(own, (r) => r.cost)),
+          requests: sum(own, (r) => r.requests),
+          cacheHitTokens: sum(own, (r) => r.cache_hit_tokens),
+          cacheMissTokens: sum(own, (r) => r.input_tokens - r.cache_hit_tokens),
+          outputTokens: sum(own, (r) => r.output_tokens),
+        };
+      });
+  }
   return {
     from,
     to,
     currency: currencies.size > 1 ? 'MIXED' : [...currencies][0] || currency || 'CNY',
     totals,
+    ...(hourly ? { granularity: 'hour' as const } : {}),
     series,
     byKey,
     byCurrency: sums,

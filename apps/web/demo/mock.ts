@@ -494,6 +494,26 @@ function previousWindow(from: string, to: string) {
     label: days === 1 ? '前一天' : `前 ${days} 天`,
   };
 }
+/** How a demo day spreads over its hours: quiet nights, a working-day hump, a late-evening tail. */
+const HOUR_SHARES = (() => {
+  const weights = Array.from({ length: 24 }, (_, h) =>
+    h < 7
+      ? h === 0
+        ? 0.6
+        : 0.05
+      : h < 9
+        ? 0.3
+        : h < 12
+          ? 1.1
+          : h < 14
+            ? 0.6
+            : h < 22
+              ? 1.4 + (h % 3) * 0.5
+              : 0.8,
+  );
+  const total = weights.reduce((n, w) => n + w, 0);
+  return weights.map((w) => w / total);
+})();
 function usageFor(
   visible: KeyRow[],
   from: string,
@@ -615,11 +635,90 @@ function usageFor(
     tokens: prior.reduce((n, r) => n + r.input + r.output, 0),
     complete: keys.length > 0 && keys.every((key) => trackingFrom(accountOf(key)) <= window.from),
   };
+  // One day: chart it by hour, like the server does once a sync has read that day's hourly split.
+  const hourly = from === to && keys.length > 0;
+  if (hourly) {
+    const split = rows.flatMap((r) =>
+      r.models.flatMap((m) =>
+        HOUR_SHARES.map((share, hour) => ({
+          key: r.key,
+          model: m.model,
+          hour,
+          cost: r6(m.cost * share),
+          input: Math.round(m.input * share),
+          output: Math.round(m.output * share),
+          cacheHit: Math.round(m.cacheHit * share),
+          requests: Math.round(m.requests * share * 3),
+        })),
+      ),
+    );
+    const sum = (list: typeof split, pick: (m: (typeof split)[number]) => number) =>
+      list.reduce((n, m) => n + pick(m), 0);
+    const parts = (
+      list: typeof split,
+      id: (m: (typeof split)[number]) => string,
+      name: (id: string) => string,
+    ) =>
+      [...new Set(list.map(id))]
+        .map((group) => {
+          const own = list.filter((m) => id(m) === group);
+          return {
+            keyId: group,
+            name: name(group),
+            cost: mixed ? 0 : r6(sum(own, (m) => m.cost)),
+            requests: sum(own, (m) => m.requests),
+            tokens: sum(own, (m) => m.input + m.output),
+          };
+        })
+        .filter((k) => k.cost > 0 || k.requests > 0)
+        .sort((a, b) => b.cost - a.cost || b.requests - a.requests);
+    const names = new Map(keys.map((k) => [k.id, k.name]));
+    series.splice(
+      0,
+      series.length,
+      ...HOUR_SHARES.map((_, hour): UsagePoint => {
+        const own = split.filter((m) => m.hour === hour);
+        return {
+          date: from,
+          hour,
+          cost: mixed ? 0 : r6(sum(own, (m) => m.cost)),
+          inputTokens: sum(own, (m) => m.input),
+          outputTokens: sum(own, (m) => m.output),
+          cacheHitTokens: sum(own, (m) => m.cacheHit),
+          requests: sum(own, (m) => m.requests),
+          byKey: parts(
+            own,
+            (m) => m.key.id,
+            (id) => names.get(id) ?? id,
+          ),
+          byModel: parts(
+            own,
+            (m) => m.model,
+            (model) => model,
+          ),
+        };
+      }),
+    );
+    for (const m of models)
+      m.series = HOUR_SHARES.map((_, hour) => {
+        const own = split.filter((x) => x.hour === hour && x.model === m.model);
+        return {
+          date: from,
+          hour,
+          cost: mixed ? 0 : r6(sum(own, (x) => x.cost)),
+          requests: sum(own, (x) => x.requests),
+          cacheHitTokens: sum(own, (x) => x.cacheHit),
+          cacheMissTokens: sum(own, (x) => x.input - x.cacheHit),
+          outputTokens: sum(own, (x) => x.output),
+        };
+      });
+  }
   return {
     from,
     to,
     currency: mixed ? 'MIXED' : [...currencies][0] || currency || 'CNY',
     totals,
+    ...(hourly ? { granularity: 'hour' as const } : {}),
     series,
     byKey,
     byCurrency,

@@ -13,6 +13,8 @@ export interface BalanceResult {
 }
 export interface DailyUsageRecord {
   date: string;
+  /** Beijing hour 0–23, only on records from fetchHourlyUsage. */
+  hour?: number;
   officialKeyName: string;
   cost: number;
   inputTokens: number;
@@ -478,6 +480,7 @@ interface UsageSlice {
   id: string;
   name: string;
   date: string;
+  time: number;
   model: string;
   cost?: number;
   usage?: unknown;
@@ -493,7 +496,7 @@ function seriesSlices(
   read: (
     bucket: Record<string, unknown>,
     entry: Record<string, unknown>,
-  ) => Omit<UsageSlice, 'id' | 'name' | 'date' | 'model'>,
+  ) => Omit<UsageSlice, 'id' | 'name' | 'date' | 'time' | 'model'>,
 ): UsageSlice[] {
   if (!Array.isArray(series)) fail('DeepSeek 用量序列结构不支持');
   const rows: UsageSlice[] = [];
@@ -509,7 +512,7 @@ function seriesSlices(
       if (date < from || date > to) fail('DeepSeek 用量返回窗口外日期');
       const model =
         typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim().slice(0, 128) : 'unknown';
-      rows.push({ id: identity.id, name: identity.name, date, model, ...read(bucket, entry) });
+      rows.push({ id: identity.id, name: identity.name, date, time, model, ...read(bucket, entry) });
     }
   }
   return rows;
@@ -579,16 +582,23 @@ function currencyOf(preferred: string | undefined, biz: unknown): string {
   if (units.length === 1) return units[0]!;
   fail('DeepSeek 费用币种不明确');
 }
-function accumulate(rows: UsageSlice[], unit: string): DailyUsageRecord[] {
+/** Beijing hour of a bucket's start time. */
+const hourOf = (time: number) => Math.floor(((((time + BEIJING_OFFSET) % 86_400) + 86_400) % 86_400) / 3600);
+function accumulate(rows: UsageSlice[], unit: string, hourly = false): DailyUsageRecord[] {
   const map = new Map<string, DailyUsageRecord>();
   const models = new Map<string, Map<string, DailyUsageRecord>>();
+  const start = (row: UsageSlice) => {
+    const record = blank(row.date, row.name, unit);
+    if (hourly) record.hour = hourOf(row.time);
+    return record;
+  };
   for (const row of rows) {
-    const key = `${row.id}\0${row.date}`;
-    const record = map.get(key) ?? blank(row.date, row.name, unit);
+    const key = hourly ? `${row.id}\0${row.date}\0${hourOf(row.time)}` : `${row.id}\0${row.date}`;
+    const record = map.get(key) ?? start(row);
     if (record.officialKeyName !== row.name) fail('DeepSeek 用量 API Key 名称不一致');
     let perModel = models.get(key);
     if (!perModel) models.set(key, (perModel = new Map()));
-    const modelRecord = perModel.get(row.model) ?? blank(row.date, row.name, unit);
+    const modelRecord = perModel.get(row.model) ?? start(row);
     // Apply the same parsing to the day total and to its model slice, so both always agree.
     for (const target of [record, modelRecord]) {
       if (row.usage !== undefined) {
@@ -613,7 +623,10 @@ function accumulate(rows: UsageSlice[], unit: string): DailyUsageRecord[] {
       }))
       .sort((a, b) => a.model.localeCompare(b.model));
   return [...map.values()].sort(
-    (a, b) => a.date.localeCompare(b.date) || a.officialKeyName.localeCompare(b.officialKeyName),
+    (a, b) =>
+      a.date.localeCompare(b.date) ||
+      (a.hour ?? 0) - (b.hour ?? 0) ||
+      a.officialKeyName.localeCompare(b.officialKeyName),
   );
 }
 export async function fetchUsage(
@@ -653,6 +666,38 @@ export async function fetchUsage(
     current = chunkEnd + DAY;
   }
   return results;
+}
+
+/**
+ * One Beijing day split by hour. The usage page asks the same routes for a one-day window and gets
+ * hourly buckets back; this checks that from the bucket times instead of trusting it. Returns null when
+ * the answer cannot be told apart from a single daily bucket (usage only in the first hour, or a
+ * coarser series): the caller then keeps the day without an hourly split.
+ */
+export async function fetchHourlyUsage(
+  creds: DeepSeekCredentials,
+  date: string,
+): Promise<DailyUsageRecord[] | null> {
+  const start = dateEpoch(date) / 1000;
+  const end = start + 86_400;
+  const token = secret(creds.userToken, 'userToken');
+  const query = `start=${start}&end=${end}&tz=${BEIJING_OFFSET}`;
+  const settled = await Promise.allSettled([
+    request(`${USAGE_AMOUNT}?${query}`, token),
+    request(`${USAGE_COST}?${query}`, token),
+  ]);
+  for (const result of settled) if (result.status === 'rejected') throw result.reason;
+  const [amountBody, costBody] = settled as PromiseFulfilledResult<Buffer>[];
+  const amountBiz = business(json(amountBody.value));
+  const costBiz = business(json(costBody.value));
+  const unit = currencyOf(creds.currency, costBiz);
+  const rows = [
+    ...amountSlices(amountBiz, date, date, start, end),
+    ...costSlices(costBiz, unit, date, date, start, end),
+  ];
+  if (rows.some((row) => (row.time - start) % 3600 !== 0)) return null;
+  if (rows.length && rows.every((row) => row.time === start)) return null;
+  return accumulate(rows, unit, true);
 }
 
 /**

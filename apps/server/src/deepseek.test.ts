@@ -5,6 +5,7 @@ import {
   DELETED_KEY_NAME,
   encryptLoginBody,
   fetchBalance,
+  fetchHourlyUsage,
   fetchOfficialKeys,
   fetchUsage,
   loginOfficial,
@@ -472,4 +473,66 @@ test('userToken from localStorage is accepted bare, quoted, or wrapped in JSON',
   assert.equal(normalizeUserToken(null), '');
   assert.equal(normalizeUserToken('null'), '');
   assert.equal(normalizeUserToken('a b'), '');
+});
+
+test('a one-day window is split by Beijing hour, and refused when it cannot be told from a daily bucket', async (t) => {
+  const key = { name: 'alpha', tracking_id: 'track-alpha' };
+  let buckets: { time: number; cost?: string; usage?: unknown }[] = [];
+  t.mock.method(globalThis, 'fetch', async (url: URL) => {
+    assert.equal(Number(url.searchParams.get('start')), day);
+    assert.equal(Number(url.searchParams.get('end')), day + 86400);
+    return keyedUsage(
+      url,
+      {
+        series: [
+          {
+            api_key: key,
+            model: 'deepseek-chat',
+            buckets: buckets.map(({ time, usage }) => ({ time, usage })),
+          },
+        ],
+      },
+      {
+        data: [
+          {
+            currency: 'CNY',
+            series: [
+              {
+                api_key: key,
+                model: 'deepseek-chat',
+                buckets: buckets.map(({ time, cost }) => ({ time, cost })),
+              },
+            ],
+          },
+        ],
+      },
+    );
+  });
+  const zero = { PROMPT_CACHE_MISS_TOKEN: 0, COMPLETION_TOKEN: 0, REQUEST: 0 };
+  // Zero-filled hours like the usage page, with activity at 00:00 and 15:00 Beijing time.
+  buckets = Array.from({ length: 24 }, (_, hour) => ({ time: day + hour * 3600, cost: '0', usage: zero }));
+  buckets[0] = {
+    time: day,
+    cost: '1.25',
+    usage: { PROMPT_CACHE_MISS_TOKEN: 100, COMPLETION_TOKEN: 10, REQUEST: 1 },
+  };
+  buckets[15] = { time: day + 15 * 3600, cost: '0.5', usage: { COMPLETION_TOKEN: 7, REQUEST: 2 } };
+  const hours = (await fetchHourlyUsage(creds, '2025-12-02'))!;
+  const active = hours.filter((r) => r.requests > 0);
+  assert.deepEqual(
+    active.map((r) => [r.date, r.hour, r.cost, r.requests, r.models[0]!.model]),
+    [
+      ['2025-12-02', 0, 1.25, 1, 'deepseek-chat'],
+      ['2025-12-02', 15, 0.5, 2, 'deepseek-chat'],
+    ],
+  );
+  // One bucket at midnight could be a daily total: no split rather than a wrong one.
+  buckets = [{ time: day, cost: '3', usage: { REQUEST: 5 } }];
+  assert.equal(await fetchHourlyUsage(creds, '2025-12-02'), null);
+  // Buckets off the hour are some other granularity.
+  buckets = [{ time: day + 1800, cost: '3', usage: { REQUEST: 5 } }];
+  assert.equal(await fetchHourlyUsage(creds, '2025-12-02'), null);
+  // A day without usage has an (empty) split.
+  buckets = [];
+  assert.deepEqual(await fetchHourlyUsage(creds, '2025-12-02'), []);
 });

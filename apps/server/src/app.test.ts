@@ -11,7 +11,7 @@ const { createApp } = await import('./app.js');
 const { fingerprint } = await import('./security.js');
 const { keyFingerprint, officialKeyMask } = await import('@ds-balance/shared');
 const { db } = await import('./db.js');
-const { dateInZone } = await import('./queries.js');
+const { dateInZone, addDays } = await import('./queries.js');
 const { syncAccount } = await import('./sync.js');
 const { checkBalanceAlerts } = await import('./notifications.js');
 const originalFetch = globalThis.fetch;
@@ -110,8 +110,13 @@ globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestIni
     const parsed = new URL(url);
     const start = Number(parsed.searchParams.get('start'));
     const end = Number(parsed.searchParams.get('end'));
-    const times: number[] = [];
-    for (let time = start; time < end; time += 86400) times.push(time);
+    // Like the usage page: a one-day window comes back by hour (here 09:00 and 15:00, half each), longer
+    // windows by day. Either way a day adds up to the same totals.
+    const hourly = end - start === 86400;
+    const times: { time: number; share: number }[] = hourly
+      ? [9, 15].map((hour) => ({ time: start + hour * 3600, share: 0.5 }))
+      : [];
+    if (!hourly) for (let time = start; time < end; time += 86400) times.push({ time, share: 1 });
     const key = { name: 'alice-main', tracking_id: 'track-alice' };
     const biz = url.includes('/amount')
       ? {
@@ -119,9 +124,13 @@ globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestIni
             {
               api_key: key,
               model: 'deepseek-chat',
-              buckets: times.map((time) => ({
+              buckets: times.map(({ time, share }) => ({
                 time,
-                usage: { PROMPT_CACHE_MISS_TOKEN: 1000, COMPLETION_TOKEN: 500, REQUEST: 2 },
+                usage: {
+                  PROMPT_CACHE_MISS_TOKEN: 1000 * share,
+                  COMPLETION_TOKEN: 500 * share,
+                  REQUEST: 2 * share,
+                },
               })),
             },
           ],
@@ -134,7 +143,7 @@ globalThis.fetch = (async (input: Parameters<typeof fetch>[0], init?: RequestIni
                 {
                   api_key: key,
                   model: 'deepseek-chat',
-                  buckets: times.map((time) => ({ time, cost: '0.002' })),
+                  buckets: times.map(({ time, share }) => ({ time, cost: String(0.002 * share) })),
                 },
               ],
             },
@@ -505,7 +514,7 @@ test('sync mirrors official keys that were never registered, without budget or a
 test('daily usage points carry a per-key breakdown that adds up to the day total', async () => {
   const response = await admin.get(`/api/usage?from=${today}&to=${today}&currency=CNY`);
   assert.equal(response.status, 200);
-  const point = response.body.series.at(-1);
+  const point = response.body.series.findLast((p: { cost: number }) => p.cost > 0);
   assert.ok(Array.isArray(point.byKey));
   assert.ok(point.byKey.length > 0);
   const sum = point.byKey.reduce((n: number, k: { cost: number }) => n + k.cost, 0);
@@ -524,12 +533,48 @@ test('usage response includes per-model daily detail stored during sync', async 
   }[];
   assert.ok(models.length > 0);
   assert.equal(models[0]!.model, 'deepseek-chat');
-  const day = models[0]!.series.at(-1)!;
-  assert.equal(
-    day.cacheMissTokens + day.cacheHitTokens,
-    1000 * response.body.byKey.filter((k: { requests: number }) => k.requests > 0).length,
+  const input = models[0]!.series.reduce((n, p) => n + p.cacheMissTokens + p.cacheHitTokens, 0);
+  assert.equal(input, 1000 * response.body.byKey.filter((k: { requests: number }) => k.requests > 0).length);
+  assert.ok(
+    response.body.series.some((p: { byModel: { name: string }[] }) =>
+      p.byModel.some((m) => m.name === 'deepseek-chat'),
+    ),
   );
-  assert.ok(response.body.series.at(-1).byModel.some((m: { name: string }) => m.name === 'deepseek-chat'));
+});
+
+test('a single day is charted by hour once a sync has read its hourly split', async () => {
+  const day = (await admin.get(`/api/usage?from=${today}&to=${today}&currency=CNY`)).body;
+  assert.equal(day.granularity, 'hour');
+  assert.equal(day.series.length, 24);
+  assert.deepEqual(
+    day.series.map((p: { hour: number }) => p.hour),
+    Array.from({ length: 24 }, (_, h) => h),
+  );
+  const active = day.series.filter((p: { requests: number }) => p.requests > 0);
+  assert.deepEqual(
+    active.map((p: { hour: number }) => p.hour),
+    [9, 15],
+  );
+  // The hours add up to the day's ledger totals, per key and per model alike.
+  const sum = (pick: (p: { cost: number; requests: number }) => number) =>
+    day.series.reduce((n: number, p: { cost: number; requests: number }) => n + pick(p), 0);
+  assert.ok(Math.abs(sum((p) => p.cost) - day.totals.cost) < 1e-6);
+  assert.equal(
+    sum((p) => p.requests),
+    day.totals.requests,
+  );
+  assert.equal(day.models[0].series.length, 24);
+  assert.equal(day.models[0].series[9].hour, 9);
+  assert.ok(active[0].byKey.length > 0 && active[0].byModel[0].name === 'deepseek-chat');
+  // Longer windows and days without a stored split stay daily.
+  const yesterday = addDays(today, -1);
+  const two = (await admin.get(`/api/usage?from=${yesterday}&to=${today}&currency=CNY`)).body;
+  assert.equal(two.granularity, undefined);
+  assert.equal(two.series.length, 2);
+  const old = addDays(today, -30);
+  const past = (await admin.get(`/api/usage?from=${old}&to=${old}&currency=CNY`)).body;
+  assert.equal(past.granularity, undefined);
+  assert.equal(past.series.length, 1);
 });
 
 test('dashboard reports the earliest synced day for the 「全部」 range, scoped to visible keys', async () => {
@@ -1108,7 +1153,6 @@ test('previous-period windows compare months with months and other ranges with t
 });
 
 test('keys carry a spending forecast, usage a previous period, and budget changes a history', async () => {
-  const { addDays } = await import('./queries.js');
   const { encrypt } = await import('./security.js');
   const accountId = 'acct-forecast';
   db.prepare(

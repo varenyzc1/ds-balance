@@ -6,6 +6,8 @@ import * as official from './deepseek.js';
 import { notifySyncFailure, notifySyncRecovered } from './notifications.js';
 import type { SyncResult } from '@ds-balance/shared';
 const syncing = new Set<string>();
+/** Recent days re-read one at a time for their hourly split (one-day views chart by hour). */
+const HOURLY_DAYS = 7;
 export function credentials(account: AccountRow): official.DeepSeekCredentials {
   return {
     apiKey: decrypt(account.api_key),
@@ -73,6 +75,18 @@ export async function syncAccount(id: string): Promise<SyncResult> {
         records.push(...(await official.fetchUsage(creds, cursor, end)));
         cursor = addDays(end, 1);
       }
+      // The hourly split is extra detail: when it cannot be read the daily ledger still stands.
+      const hourly: { date: string; records: official.DailyUsageRecord[] }[] = [];
+      const hourlyFrom = addDays(today, 1 - HOURLY_DAYS) > start ? addDays(today, 1 - HOURLY_DAYS) : start;
+      try {
+        for (let day = hourlyFrom; day <= today; day = addDays(day, 1)) {
+          const records = await official.fetchHourlyUsage(creds, day);
+          if (records) hourly.push({ date: day, records });
+        }
+      } catch (error) {
+        if (error instanceof official.DeepSeekError && error.kind === 'auth') throw error;
+        warnings.push('分小时用量读取失败，单日图表暂按整天显示');
+      }
       const keyMap = new Map(keys.map((key) => [key.official_key_name, key]));
       const unknown = new Set<string>();
       for (const row of records) if (!keyMap.has(row.officialKeyName)) unknown.add(row.officialKeyName);
@@ -130,6 +144,41 @@ export async function syncAccount(id: string): Promise<SyncResult> {
               m.requests,
             );
           count++;
+        }
+        const removeHours = db.prepare('DELETE FROM usage_hourly WHERE key_id=? AND date>=? AND date<=?');
+        const markDay = db.prepare('INSERT OR IGNORE INTO usage_hourly_days (account_id,date) VALUES (?,?)');
+        const insertHour =
+          db.prepare(`INSERT INTO usage_hourly (key_id,date,hour,model,cost,input_tokens,output_tokens,cache_hit_tokens,requests) VALUES (?,?,?,?,?,?,?,?,?)
+          ON CONFLICT(key_id,date,hour,model) DO UPDATE SET cost=cost+excluded.cost,input_tokens=input_tokens+excluded.input_tokens,
+          output_tokens=output_tokens+excluded.output_tokens,cache_hit_tokens=cache_hit_tokens+excluded.cache_hit_tokens,requests=requests+excluded.requests`);
+        // Every rewritten day drops its old split; only the days just read get one back, so an hourly
+        // chart never disagrees with the day it splits.
+        for (const key of keys) removeHours.run(key.id, start, today);
+        db.prepare('DELETE FROM usage_hourly_days WHERE account_id=? AND date>=? AND date<=?').run(
+          id,
+          start,
+          today,
+        );
+        for (const day of hourly) {
+          for (const row of day.records) {
+            const key = keyMap.get(row.officialKeyName);
+            if (!key || row.hour === undefined) continue;
+            if (row.currency !== account.currency || row.date !== day.date)
+              throw new official.DeepSeekError('官方分小时用量与查询日期或币种不一致，已取消本次写入');
+            for (const m of row.models)
+              insertHour.run(
+                key.id,
+                day.date,
+                row.hour,
+                m.model,
+                money(m.cost),
+                m.inputTokens,
+                m.outputTokens,
+                m.cacheHitTokens,
+                m.requests,
+              );
+          }
+          markDay.run(id, day.date);
         }
         for (const key of keys)
           db.prepare('UPDATE api_keys SET last_sync_at=? WHERE id=?').run(new Date().toISOString(), key.id);

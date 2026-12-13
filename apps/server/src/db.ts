@@ -40,6 +40,19 @@ CREATE TABLE IF NOT EXISTS usage_model_daily (
  PRIMARY KEY(key_id, date, model)
 );
 CREATE INDEX IF NOT EXISTS idx_usage_model_date ON usage_model_daily(date);
+CREATE TABLE IF NOT EXISTS usage_hourly (
+ key_id TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+ date TEXT NOT NULL, hour INTEGER NOT NULL CHECK(hour BETWEEN 0 AND 23), model TEXT NOT NULL,
+ cost INTEGER NOT NULL DEFAULT 0, input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+ cache_hit_tokens INTEGER NOT NULL DEFAULT 0, requests INTEGER NOT NULL DEFAULT 0,
+ PRIMARY KEY(key_id, date, hour, model)
+);
+CREATE INDEX IF NOT EXISTS idx_usage_hourly_date ON usage_hourly(date);
+-- Days whose hourly split was read for every key of the account (an empty day has no usage_hourly rows).
+CREATE TABLE IF NOT EXISTS usage_hourly_days (
+ account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE, date TEXT NOT NULL,
+ PRIMARY KEY(account_id, date)
+);
 CREATE INDEX IF NOT EXISTS idx_key_owner ON api_keys(owner_id);
 CREATE TABLE IF NOT EXISTS key_notifiers (
  key_id TEXT PRIMARY KEY REFERENCES api_keys(id) ON DELETE CASCADE,

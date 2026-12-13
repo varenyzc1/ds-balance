@@ -81,6 +81,8 @@ export interface BudgetChange {
 }
 export interface UsagePoint {
   date: string;
+  /** Beijing hour 0–23 when the response is split by hour (granularity 'hour'). */
+  hour?: number;
   cost: number;
   inputTokens: number;
   outputTokens: number;
@@ -101,6 +103,7 @@ export interface ModelUsageSummary {
   cacheHitTokens: number;
   series: {
     date: string;
+    hour?: number;
     cost: number;
     requests: number;
     cacheHitTokens: number;
@@ -123,6 +126,8 @@ export interface UsageResponse {
   to: string;
   currency: string;
   totals: Omit<UsagePoint, 'date'>;
+  /** 'hour' when a one-day window has its hourly split: series then holds 24 points, one per hour. */
+  granularity?: 'day' | 'hour';
   series: UsagePoint[];
   byKey: KeyUsageSummary[];
   byCurrency: { currency: string; cost: number }[];

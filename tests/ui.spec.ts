@@ -297,6 +297,34 @@ test('usage pages compare with the previous period, forecast budgets and export 
   expect(errors).toEqual([]);
 });
 
+test('a one-day range charts usage by hour, like the official usage page', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (e) => errors.push(e.message));
+  await page.setViewportSize({ width: 1440, height: 1000 });
+  await login(page, 'admin', 'DemoAdmin2026!');
+  await page.getByRole('button', { name: '选择时间范围' }).click();
+  await page.getByRole('dialog', { name: '选择时间范围' }).getByRole('button', { name: '昨天' }).click();
+  const chart = page.locator('.chart').first();
+  // Hourly axis, first and last hour labelled like the official chart.
+  await expect(chart.getByText('00:00', { exact: true })).toBeVisible();
+  await expect(chart.getByText('23:00', { exact: true })).toBeVisible();
+  await expect(chart.locator('.recharts-bar-rectangle').first()).toBeVisible();
+  await page.mouse.move(0, 0);
+  await page.screenshot({ path: '.data/screenshots/admin-hourly.png', fullPage: true });
+  const box = (await chart.locator('.recharts-bar-rectangle').last().boundingBox())!;
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await expect(chart.locator('.chart-tooltip__head strong')).toHaveText(/^\d{2}:00～\d{2}:00$/);
+  const csv = page.waitForEvent('download');
+  await page.getByRole('button', { name: '导出 CSV' }).click();
+  const lines = (await downloaded(await csv))
+    .replace(/^\uFEFF/, '')
+    .trim()
+    .split('\r\n');
+  expect(lines[0]).toBe('时段,API Key,币种,消费金额,请求次数,Tokens');
+  expect(lines[1]).toMatch(/^\d{4}-\d{2}-\d{2} \d{2}:00,/);
+  expect(errors).toEqual([]);
+});
+
 test('admins see budget forecasts and history, and configure usage-anomaly alerts', async ({ page }) => {
   const errors: string[] = [];
   page.on('pageerror', (e) => errors.push(e.message));

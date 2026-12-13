@@ -312,7 +312,14 @@ const PALETTE = [
 ];
 const TOKEN_COLORS = ['#0C70F3', '#60B3FE', '#A0DCFD'];
 const axisTick = { fill: 'var(--muted)', fontSize: 12 };
-const dateTick = (v: unknown) => short(String(v));
+const hh = (hour: number) => `${String(hour).padStart(2, '0')}:00`;
+/** Axis label of a bar: its hour on a one-day chart, otherwise its day. */
+const slotLabel = (p: { date: string; hour?: number }) => (p.hour === undefined ? short(p.date) : hh(p.hour));
+/** Tooltip title: 「15:00～16:00」 like the official page, or 「12月13日」. */
+const slotTitle = (p: { date: string; hour?: number }) =>
+  p.hour === undefined
+    ? `${Number(p.date.slice(5, 7))}月${Number(p.date.slice(8))}日`
+    : `${hh(p.hour)}～${hh(p.hour + 1)}`;
 const compact = (v: number) =>
   new Intl.NumberFormat('zh-CN', {
     notation: v >= 10_000 ? 'compact' : 'standard',
@@ -353,9 +360,7 @@ function CostTooltip({
   return (
     <div className="chart-tooltip">
       <div className="chart-tooltip__head">
-        <strong>
-          {Number(point.date.slice(5, 7))}月{Number(point.date.slice(8))}日
-        </strong>
+        <strong>{slotTitle(point)}</strong>
         <span>{money(point.cost, currency)}</span>
       </div>
       {rows.length ? (
@@ -372,7 +377,7 @@ function CostTooltip({
           ))}
         </ul>
       ) : (
-        <p className="muted small">当天没有消费</p>
+        <p className="muted small">{point.hour === undefined ? '当天' : '这一小时'}没有消费</p>
       )}
       <div className="chart-tooltip__foot muted small">
         共 {number(point.requests)} 次请求 · {number(point.inputTokens + point.outputTokens)} tokens
@@ -401,7 +406,7 @@ export function CostChart({
     const groups = [...totals].sort((a, b) => b[1].cost - a[1].cost).map(([id, t]) => ({ id, name: t.name }));
     const colors = new Map(groups.map((g, i) => [g.id, PALETTE[i % PALETTE.length]!]));
     const rows = series.map((point) => {
-      const row: Record<string, unknown> = { ...point };
+      const row: Record<string, unknown> = { ...point, slot: slotLabel(point) };
       for (const item of (group === 'model' ? point.byModel : point.byKey) ?? [])
         row[`g:${item.keyId}`] = item.cost;
       return row;
@@ -415,8 +420,8 @@ export function CostChart({
           <BarChart data={rows} margin={{ top: 12, right: 12, bottom: 0, left: 0 }}>
             <CartesianGrid strokeDasharray="0" vertical={false} stroke="var(--chart-grid)" />
             <XAxis
-              dataKey="date"
-              tickFormatter={dateTick}
+              dataKey="slot"
+              interval="preserveStartEnd"
               axisLine={false}
               tickLine={false}
               tick={axisTick}
@@ -478,13 +483,14 @@ function SimpleTooltip({
 }) {
   const point = payload?.[0]?.payload;
   if (!active || !point) return null;
-  const date = String(point.date);
+  const title = slotTitle({
+    date: String(point.date),
+    hour: point.hour === undefined ? undefined : Number(point.hour),
+  });
   return (
     <div className="chart-tooltip">
       <div className="chart-tooltip__head">
-        <strong>
-          {Number(date.slice(5, 7))}月{Number(date.slice(8))}日
-        </strong>
+        <strong>{title}</strong>
       </div>
       <ul>
         {rows.map((r) => (
@@ -501,6 +507,9 @@ function SimpleTooltip({
     </div>
   );
 }
+
+const slotted = <T extends { date: string; hour?: number }>(series: T[]) =>
+  series.map((p) => ({ ...p, slot: slotLabel(p) }));
 
 function ModelCard({ title, total, children }: { title: string; total: string; children: ReactNode }) {
   return (
@@ -528,11 +537,11 @@ export function ModelUsageSection({ models, currency }: { models: ModelUsageSumm
           <div className={`model-grid ${m.inputTokens + m.outputTokens > 0 ? '' : 'single'}`}>
             <ModelCard title="API 请求次数" total={`${number(m.requests)} 次`}>
               <ResponsiveContainer width="100%" height="100%">
-                <BarChart data={m.series} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
+                <BarChart data={slotted(m.series)} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
                   <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
                   <XAxis
-                    dataKey="date"
-                    tickFormatter={dateTick}
+                    dataKey="slot"
+                    interval="preserveStartEnd"
                     axisLine={false}
                     tickLine={false}
                     tick={axisTick}
@@ -567,11 +576,11 @@ export function ModelUsageSection({ models, currency }: { models: ModelUsageSumm
             {m.inputTokens + m.outputTokens > 0 && (
               <ModelCard title="Tokens" total={number(m.inputTokens + m.outputTokens)}>
                 <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={m.series} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
+                  <BarChart data={slotted(m.series)} margin={{ top: 8, right: 8, bottom: 0, left: 0 }}>
                     <CartesianGrid vertical={false} stroke="var(--chart-grid)" />
                     <XAxis
-                      dataKey="date"
-                      tickFormatter={dateTick}
+                      dataKey="slot"
+                      interval="preserveStartEnd"
                       axisLine={false}
                       tickLine={false}
                       tick={axisTick}
@@ -623,19 +632,22 @@ function csvCell(value: string | number): string {
   const safe = /^[=+\-@\t\r]/.test(value) ? `'${value}` : value;
   return /[",\n\r]/.test(safe) ? `"${safe.replace(/"/g, '""')}"` : safe;
 }
-/** Daily rows of the shown usage, split the same way as the chart (by API key or by call type). */
+/** Daily (or, for one day, hourly) rows of the shown usage, split the same way as the chart. */
 export function usageCsv(usage: UsageResponse, currency: string, group: CostGroup): string {
+  const when = (p: { date: string; hour?: number }) =>
+    p.hour === undefined ? p.date : `${p.date} ${hh(p.hour)}`;
+  const head = usage.granularity === 'hour' ? '时段' : '日期';
   const rows: (string | number)[][] =
     group === 'apiKey'
       ? [
-          ['日期', 'API Key', '币种', '消费金额', '请求次数', 'Tokens'],
+          [head, 'API Key', '币种', '消费金额', '请求次数', 'Tokens'],
           ...usage.series.flatMap((point) =>
-            (point.byKey ?? []).map((k) => [point.date, k.name, currency, k.cost, k.requests, k.tokens]),
+            (point.byKey ?? []).map((k) => [when(point), k.name, currency, k.cost, k.requests, k.tokens]),
           ),
         ]
       : [
           [
-            '日期',
+            head,
             '调用类型',
             '币种',
             '消费金额',
@@ -649,7 +661,7 @@ export function usageCsv(usage: UsageResponse, currency: string, group: CostGrou
               model.series
                 .filter((day) => day.cost > 0 || day.requests > 0)
                 .map((day) => [
-                  day.date,
+                  when(day),
                   model.model,
                   currency,
                   day.cost,
@@ -679,7 +691,7 @@ export function ExportCsvButton({
       type="button"
       className="usage-export"
       disabled={!usage}
-      title={group === 'apiKey' ? '按 API Key 导出每日明细' : '按调用类型导出每日明细'}
+      title={`按${group === 'apiKey' ? ' API Key ' : '调用类型'}导出每${usage?.granularity === 'hour' ? '小时' : '日'}明细`}
       onClick={() => {
         if (!usage) return;
         // BOM so Excel opens the UTF-8 Chinese headers correctly.
