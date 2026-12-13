@@ -88,6 +88,21 @@ export const panelCss = `${base}${theme}
     background: var(--panel); color: var(--text); width: 100%;
   }
   .row select { width: auto; flex: 1; min-width: 0; }
+  .num { position: relative; display: flex; width: 100%; }
+  .num input { padding-right: 40px; font-variant-numeric: tabular-nums; appearance: textfield; -moz-appearance: textfield; }
+  .num input::-webkit-outer-spin-button, .num input::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+  .num-steps {
+    position: absolute; top: 1px; right: 1px; bottom: 1px; display: flex; flex-direction: column; width: 30px;
+    border-left: 1px solid var(--line); border-radius: 0 7px 7px 0; overflow: hidden; opacity: .7; transition: opacity .15s;
+  }
+  .num:hover .num-steps, .num:focus-within .num-steps { opacity: 1; }
+  .num-steps button {
+    flex: 1 1 0; display: flex; align-items: center; justify-content: center; min-height: 0; padding: 0;
+    border: 0; border-radius: 0; background: transparent; color: var(--muted); user-select: none; touch-action: manipulation;
+  }
+  .num-steps button + button { border-top: 1px solid var(--line); }
+  .num-steps button:hover:not(:disabled) { background: var(--soft); color: var(--primary); }
+  .num-steps button:disabled { opacity: .35; cursor: default; }
   .dd { position: relative; width: 100%; }
   .dd-trigger {
     display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%;

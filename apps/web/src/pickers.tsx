@@ -1,7 +1,12 @@
-import { useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  InputHTMLAttributes,
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react';
 import { createPortal } from 'react-dom';
-import { CalendarDays, ChevronLeft, ChevronRight, Clock } from 'lucide-react';
+import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, Clock } from 'lucide-react';
+import { stepValue } from '@ds-balance/shared';
 import { usePopoverPosition, useOutsideClose } from './select';
 
 /**
@@ -266,6 +271,104 @@ export function TimeInput({
           </div>,
           document.body,
         )}
+    </div>
+  );
+}
+
+/**
+ * <input type="number"> with self-drawn step buttons instead of the browser's spinner. The native input
+ * stays (uncontrolled, in the form, with its min/max/step checks); the buttons and ↑/↓ move it by
+ * `increment` (default: step, or 1), so a money field can validate to 0.0001 yet step by whole yuan.
+ * Hold a button to keep stepping.
+ */
+export function NumberInput({
+  increment,
+  className,
+  onInput,
+  ...props
+}: Omit<InputHTMLAttributes<HTMLInputElement>, 'type'> & { increment?: number }) {
+  const input = useRef<HTMLInputElement>(null);
+  const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const [edge, setEdge] = useState({ min: false, max: false });
+  const bounds = () => ({
+    min: props.min === undefined ? undefined : String(props.min),
+    max: props.max === undefined ? undefined : String(props.max),
+    step: props.step === undefined ? undefined : String(props.step),
+  });
+  const by = increment ?? (props.step && props.step !== 'any' ? Number(props.step) : 1);
+  const measure = () => {
+    const el = input.current;
+    if (!el) return;
+    const value = el.value === '' ? NaN : Number(el.value);
+    setEdge({
+      min: el.min !== '' && value <= Number(el.min),
+      max: el.max !== '' && value >= Number(el.max),
+    });
+  };
+  useEffect(measure, [props.min, props.max]);
+  const stop = () => clearTimeout(timer.current);
+  useEffect(() => stop, []);
+  const step = (up: boolean) => {
+    const el = input.current;
+    if (!el || el.disabled || el.readOnly) return false;
+    const next = stepValue(el.value, up, { by, ...bounds() });
+    if (next === null) return false;
+    el.value = next;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+    measure();
+    return true;
+  };
+  const press = (up: boolean) => (event: ReactPointerEvent) => {
+    if (event.button !== 0) return;
+    event.preventDefault(); // keep focus (and the caret) in the field
+    input.current?.focus({ preventScroll: true });
+    stop();
+    if (!step(up)) return;
+    const repeat = (delay: number) => {
+      timer.current = setTimeout(() => {
+        if (step(up)) repeat(Math.max(40, delay * 0.8));
+      }, delay);
+    };
+    repeat(400);
+  };
+  return (
+    <div className={`ds-number ${className ?? ''}`}>
+      <input
+        {...props}
+        ref={input}
+        type="number"
+        onInput={(e) => {
+          measure();
+          onInput?.(e);
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+            e.preventDefault();
+            step(e.key === 'ArrowUp');
+          }
+          props.onKeyDown?.(e);
+        }}
+        // The browser would otherwise step a focused number field on scroll.
+        onWheel={(e) => e.currentTarget.blur()}
+      />
+      <div className="ds-number-steps" aria-hidden="true">
+        {([true, false] as const).map((up) => (
+          <button
+            key={String(up)}
+            type="button"
+            tabIndex={-1}
+            disabled={props.disabled || (up ? edge.max : edge.min)}
+            onPointerDown={press(up)}
+            onPointerUp={stop}
+            onPointerLeave={stop}
+            onPointerCancel={stop}
+            onClick={(e) => e.preventDefault()}
+          >
+            {up ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+          </button>
+        ))}
+      </div>
     </div>
   );
 }

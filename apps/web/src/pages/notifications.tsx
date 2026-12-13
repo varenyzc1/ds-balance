@@ -6,7 +6,7 @@ import { api, dateTime } from '../api';
 import { Empty, ErrorBox, Loading, useApp } from '../ui';
 import { Select } from '../select';
 import { useResource, PageHeader, Retry, Status, useMutation } from './common';
-import { TimeInput } from '../pickers';
+import { NumberInput, TimeInput } from '../pickers';
 type NotificationInput = {
   enabled: boolean;
   domain: 'feishu' | 'lark';
@@ -244,9 +244,8 @@ function FeishuSettings({
         <div className="form-grid">
           <label>
             倍数阈值
-            <input
+            <NumberInput
               name="anomalyMultiplier"
-              type="number"
               min="1.5"
               max="100"
               step="0.5"
@@ -256,9 +255,9 @@ function FeishuSettings({
           </label>
           <label>
             最低金额 <small>（今日消费低于此值不提醒）</small>
-            <input
+            <NumberInput
               name="anomalyMinCost"
-              type="number"
+              increment={1}
               min="0"
               step="0.01"
               required

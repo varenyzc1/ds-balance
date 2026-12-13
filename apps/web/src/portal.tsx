@@ -36,7 +36,7 @@ import {
 import { Select } from './select';
 import { ThemePicker } from './theme';
 import './styles.css';
-import { TimeInput } from './pickers';
+import { NumberInput, TimeInput } from './pickers';
 
 const STORAGE = 'ds-balance.portal.keys';
 const MAX_KEYS = 20;
@@ -878,9 +878,9 @@ function FeishuPanel({ keyHashes, found }: { keyHashes: string[]; found: PortalK
           </label>
           <label>
             告警阈值（{currency}）
-            <input
+            <NumberInput
               name="alertThreshold"
-              type="number"
+              increment={1}
               min={0}
               step="0.01"
               defaultValue={config?.alertThreshold ?? 10}

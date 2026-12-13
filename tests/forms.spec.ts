@@ -59,3 +59,43 @@ test('admin forms create an owner, account and key; the holder sees it on the us
   await page.getByRole('button', { name: '确认删除', exact: true }).click();
   await expect(page.getByRole('dialog')).toHaveCount(0);
 });
+
+test('number fields use self-drawn steppers: click, hold, arrow keys and bounds', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.goto('/admin');
+  await page.getByLabel('用户名', { exact: true }).fill('admin');
+  await page.getByLabel('密码', { exact: true }).fill('DemoAdmin2026!');
+  await page.getByRole('button', { name: '登录', exact: true }).click();
+  await expect(page).toHaveURL(/admin\/overview/);
+  await page.goto('/admin/settings');
+  const input = page.getByLabel('自动同步间隔（分钟）');
+  const field = page.locator('.ds-number', { has: input });
+  const [up, down] = [field.locator('button').first(), field.locator('button').last()];
+  // The browser's own spinner is hidden.
+  expect(await input.evaluate((el) => getComputedStyle(el).appearance)).toBe('textfield');
+  await input.fill('30');
+  await up.click();
+  await expect(input).toHaveValue('35');
+  await down.click();
+  await down.click();
+  await expect(input).toHaveValue('25');
+  await expect(input).toBeFocused();
+  await page.keyboard.press('ArrowUp');
+  await expect(input).toHaveValue('30');
+  // Holding a button keeps stepping.
+  await up.hover();
+  await page.mouse.down();
+  await page.waitForTimeout(900);
+  await page.mouse.up();
+  expect(Number(await input.inputValue())).toBeGreaterThan(40);
+  // At a bound the button is disabled and the value stays clamped.
+  await input.fill('1438');
+  await up.click();
+  await expect(input).toHaveValue('1440');
+  await expect(up).toBeDisabled();
+  await input.fill('7');
+  await down.click();
+  await expect(input).toHaveValue('5');
+  await expect(down).toBeDisabled();
+  await page.screenshot({ path: '.data/screenshots/number-stepper.png' });
+});

@@ -9,6 +9,7 @@ import { Combobox, Select } from '../select';
 import { ForecastLine, Progress } from '../widgets';
 import { useResource, PageHeader, Retry, Status, useMutation } from './common';
 import { keyFingerprint, officialKeyMask } from '@ds-balance/shared';
+import { NumberInput } from '../pickers';
 const fullKeyFields = (raw: string) => {
   const key = raw.trim();
   return key ? { apiKeyHash: keyFingerprint(key), apiKeyMask: officialKeyMask(key) } : {};
@@ -344,9 +345,9 @@ function KeyEditor({
         <div className="form-grid">
           <label>
             预算（{accounts.data?.find((a) => a.id === accountId)?.currency || '账号币种'}）
-            <input
+            <NumberInput
               name="budget"
-              type="number"
+              increment={10}
               min="0"
               max="1000000000"
               step="0.0001"
@@ -356,9 +357,9 @@ function KeyEditor({
           </label>
           <label>
             低余额告警阈值
-            <input
+            <NumberInput
               name="alertThreshold"
-              type="number"
+              increment={1}
               min="0"
               step="0.0001"
               required

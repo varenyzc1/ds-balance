@@ -1,4 +1,4 @@
-import { keyFingerprint, officialKeyMask } from '@ds-balance/shared';
+import { keyFingerprint, officialKeyMask, stepValue } from '@ds-balance/shared';
 /**
  * Runs on platform.deepseek.com. Reads the signed-in official account's login token and key list the
  * same way the official pages do, asks DS Balance which of its accounts this is, then:
@@ -283,6 +283,63 @@ function icon(d: string, size = 16): SVGSVGElement {
   return svg;
 }
 const CHEVRON = 'm6 9 6 6 6-6';
+const CHEVRON_UP = 'm18 15-6-6-6 6';
+/**
+ * A number field with self-drawn step buttons (the browser's spinner is hidden), like the admin app's
+ * NumberInput: buttons and ↑/↓ move by `by`, clamped and rounded to the field's step; hold to repeat.
+ */
+function stepper(input: HTMLInputElement, by: number): HTMLElement {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stop = () => clearTimeout(timer);
+  const buttons = [true, false].map((up) =>
+    h('button', { type: 'button', tabIndex: -1 }, icon(up ? CHEVRON_UP : CHEVRON, 14)),
+  );
+  const measure = () => {
+    const value = input.value === '' ? NaN : Number(input.value);
+    buttons[0]!.disabled = input.max !== '' && value >= Number(input.max);
+    buttons[1]!.disabled = input.min !== '' && value <= Number(input.min);
+  };
+  const step = (up: boolean) => {
+    const next = stepValue(input.value, up, { by, min: input.min, max: input.max, step: input.step });
+    if (next === null) return false;
+    input.value = next;
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  };
+  buttons.forEach((button, i) => {
+    const up = i === 0;
+    button.addEventListener('pointerdown', (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      input.focus({ preventScroll: true });
+      stop();
+      if (!step(up)) return;
+      const repeat = (delay: number) => {
+        timer = setTimeout(() => {
+          if (step(up)) repeat(Math.max(40, delay * 0.8));
+        }, delay);
+      };
+      repeat(400);
+    });
+    for (const type of ['pointerup', 'pointerleave', 'pointercancel']) button.addEventListener(type, stop);
+    button.addEventListener('click', (event) => event.preventDefault());
+  });
+  input.addEventListener('input', measure);
+  input.addEventListener('keydown', (event) => {
+    if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+    event.preventDefault();
+    step(event.key === 'ArrowUp');
+  });
+  input.addEventListener('wheel', () => input.blur(), { passive: true });
+  measure();
+  return h(
+    'div',
+    { className: 'num' },
+    input,
+    h('div', { className: 'num-steps', 'aria-hidden': 'true' }, ...buttons),
+  );
+}
 const CHECK = 'M20 6 9 17l-5-5';
 interface Dropdown {
   el: HTMLElement;
@@ -917,7 +974,12 @@ function openEditor(
       : null,
     field('显示名称（DS Balance）', name),
     field('归属人', owner.el, '新增归属人请到管理端「归属人」页面'),
-    h('div', { className: 'grid' }, field(`预算（${currency}）`, budget), field('低余额阈值', threshold)),
+    h(
+      'div',
+      { className: 'grid' },
+      field(`预算（${currency}）`, stepper(budget, 10)),
+      field('低余额阈值', stepper(threshold, 1)),
+    ),
     field(
       '完整 API Key',
       fullKey,

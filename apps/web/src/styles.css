@@ -3194,3 +3194,68 @@ label.portal-remember {
   background: var(--primary-action);
   color: var(--on-accent);
 }
+
+/* Self-drawn number stepper (NumberInput): the browser's spinner hidden, two stacked buttons inside the field. */
+.ds-number {
+  position: relative;
+  display: flex;
+  width: 100%;
+  min-width: 0;
+}
+.ds-number input {
+  padding-right: 40px;
+  font-variant-numeric: tabular-nums;
+  -moz-appearance: textfield;
+  appearance: textfield;
+}
+.ds-number input::-webkit-outer-spin-button,
+.ds-number input::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+.ds-number-steps {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  bottom: 1px;
+  display: flex;
+  flex-direction: column;
+  width: 30px;
+  border-left: 1px solid var(--field-border);
+  border-radius: 0 9px 9px 0;
+  overflow: hidden;
+  opacity: 0.7;
+  transition: opacity 0.15s;
+}
+.ds-number:hover .ds-number-steps,
+.ds-number:focus-within .ds-number-steps {
+  opacity: 1;
+}
+.ds-number:focus-within .ds-number-steps {
+  border-left-color: var(--primary-soft-2);
+}
+.ds-number-steps button {
+  flex: 1 1 0;
+  min-height: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: var(--muted);
+  touch-action: manipulation;
+  user-select: none;
+}
+.ds-number-steps button + button {
+  border-top: 1px solid var(--field-border);
+}
+.ds-number-steps button:hover:not(:disabled) {
+  background: var(--primary-soft);
+  color: var(--primary-text);
+}
+.ds-number-steps button:active:not(:disabled) {
+  background: var(--primary-soft-2);
+}
+.ds-number-steps button:disabled {
+  opacity: 0.35;
+  background: transparent;
+}

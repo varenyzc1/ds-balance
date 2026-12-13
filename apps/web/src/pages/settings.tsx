@@ -6,6 +6,7 @@ import { api, dateTime, number } from '../api';
 import { Empty, ErrorBox, Loading, Modal, useApp } from '../ui';
 import { ThemePicker } from '../theme';
 import { useResource, PageHeader, Retry, useMutation } from './common';
+import { NumberInput } from '../pickers';
 export function SettingsPage() {
   const resource = useResource<AppSettings>('/admin/settings');
   const audit = useResource<AuditEntry[]>('/admin/audit');
@@ -48,9 +49,9 @@ export function SettingsPage() {
             <div className="form-grid">
               <label>
                 自动同步间隔（分钟）
-                <input
-                  type="number"
+                <NumberInput
                   name="syncIntervalMinutes"
+                  increment={5}
                   required
                   min="5"
                   max="1440"
@@ -60,8 +61,7 @@ export function SettingsPage() {
               </label>
               <label>
                 通知与审计日志保留天数
-                <input
-                  type="number"
+                <NumberInput
                   name="retentionDays"
                   required
                   min="30"

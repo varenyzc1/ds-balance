@@ -444,3 +444,4 @@ export interface SyncResult {
  Errors: {error:string,code?:string}. No demo fallback on upstream errors. Date window is inclusive, timezone Asia/Shanghai by default.
  */
 export * from './keys.js';
+export * from './number.js';
