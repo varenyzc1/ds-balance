@@ -2,7 +2,7 @@
 import { useState } from 'react';
 import type { FormEvent } from 'react';
 import { History, KeyRound, Pencil, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react';
-import type { Account, ApiKey, BudgetChange, OfficialKey, User } from '@ds-balance/shared';
+import type { Account, ApiKey, BudgetChange, OfficialKey, QuotaPool, User } from '@ds-balance/shared';
 import { api, dateTime, money, number } from '../api';
 import { Empty, ErrorBox, Loading, Modal, useApp } from '../ui';
 import { Combobox, Select } from '../select';
@@ -10,6 +10,8 @@ import { ForecastLine, Progress } from '../widgets';
 import { useResource, PageHeader, Retry, Status, useMutation } from './common';
 import { keyFingerprint, officialKeyMask } from '@ds-balance/shared';
 import { NumberInput } from '../pickers';
+/** The pool picker's last option: create a pool for this key on save. */
+const NEW_POOL = '__new__';
 const fullKeyFields = (raw: string) => {
   const key = raw.trim();
   return key ? { apiKeyHash: keyFingerprint(key), apiKeyMask: officialKeyMask(key) } : {};
@@ -55,8 +57,9 @@ export function KeysPage() {
       <div className="accounting-note">
         <ShieldCheck size={18} />
         <span>
-          个人剩余 = 分配额度 −
-          账号记账起始日以来的账本消费。此额度用于记账，不代表官方钱包余额，也不限制官方调用。官方用量可能延迟同步，监控开关仅控制监控与告警。
+          个人剩余 = 分配额度 − 账号记账起始日以来的账本消费；加入额度池的 Key 共用池的额度，剩余 = 池预算 −
+          池内各 Key
+          消费之和。此额度用于记账，不代表官方钱包余额，也不限制官方调用。官方用量可能延迟同步，监控开关仅控制监控与告警。
         </span>
       </div>
       <section className="panel">
@@ -111,6 +114,14 @@ export function KeysPage() {
                       <PortalStatus status={k.portalStatus} />
                     </td>
                     <td className="budget-cell">
+                      {k.pool && (
+                        <span
+                          className="pill pool-pill"
+                          title={`与另外 ${k.pool.keyCount - 1} 个 Key 共用额度池`}
+                        >
+                          共享 · {k.pool.name}
+                        </span>
+                      )}
                       <strong>
                         {money(k.used, k.currency)}{' '}
                         <span className="muted">
@@ -118,8 +129,13 @@ export function KeysPage() {
                         </span>
                       </strong>
                       <Progress used={k.used} budget={k.budget} />
+                      {k.pool && (
+                        <small className="muted block">本 Key 已用 {money(k.keyUsed, k.currency)}</small>
+                      )}
                       {k.budget > 0 && (
-                        <small className="muted">低余额阈值 {money(k.alertThreshold, k.currency)}</small>
+                        <small className="muted block">
+                          {k.pool ? '池低余额阈值' : '低余额阈值'} {money(k.alertThreshold, k.currency)}
+                        </small>
                       )}
                     </td>
                     <td>
@@ -185,7 +201,14 @@ export function KeysPage() {
           }}
         />
       )}
-      {history && <BudgetHistory apiKey={history} onClose={() => setHistory(null)} />}
+      {history && (
+        <BudgetHistory
+          title={`预算调整记录 · ${history.name}`}
+          path={`/admin/keys/${history.id}/budget-history`}
+          currency={history.currency}
+          onClose={() => setHistory(null)}
+        />
+      )}
       {deleting && (
         <Modal title="确认删除 Key" onClose={() => setDeleting(null)}>
           <p>确定删除「{deleting.name}」的本地登记和预算分配？此操作无法撤销。</p>
@@ -223,13 +246,27 @@ function KeyEditor({
 }) {
   const accounts = useResource<Account[]>('/admin/accounts');
   const users = useResource<User[]>('/admin/users');
+  const pools = useResource<QuotaPool[]>('/admin/pools');
   const [accountId, setAccountId] = useState(value === 'new' ? '' : value.accountId);
+  const [ownerId, setOwnerId] = useState(value === 'new' ? '' : value.ownerId || '');
+  const [mode, setMode] = useState<'own' | 'pool'>(value !== 'new' && value.pool ? 'pool' : 'own');
+  const [poolId, setPoolId] = useState(value !== 'new' && value.pool ? value.pool.id : '');
   const [official, setOfficial] = useState<OfficialKey[]>([]);
   const [officialError, setOfficialError] = useState('');
   const [fetching, setFetching] = useState(false);
   const mutation = useMutation();
   const { notify } = useApp();
   const editing = value !== 'new';
+  const currency = accounts.data?.find((a) => a.id === accountId)?.currency;
+  // Pools this key can draw on: its owner's, in its account's currency.
+  const choices = (pools.data ?? []).filter((p) => p.ownerId === ownerId && p.currency === currency);
+  const newPool = poolId === NEW_POOL;
+  // Moving an existing key into an existing pool: its whole spending joins the pool's.
+  const joining =
+    editing && mode === 'pool' && !newPool
+      ? choices.find((p) => p.id === poolId && p.id !== value.pool?.id)
+      : undefined;
+  const [mergeBudget, setMergeBudget] = useState(true);
   async function fetchKeys() {
     setFetching(true);
     setOfficialError('');
@@ -244,20 +281,44 @@ function KeyEditor({
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const f = new FormData(e.currentTarget);
+    const pooled = mode === 'pool' && !!ownerId;
     const body = {
       accountId,
       name: String(f.get('name')),
       officialKeyName: String(f.get('officialKeyName')),
       // The full key stays in this browser: only its fingerprint and official mask are sent.
       ...fullKeyFields(String(f.get('apiKey') || '')),
-      ownerId: String(f.get('ownerId') || '') || null,
-      budget: Number(f.get('budget')),
-      alertThreshold: Number(f.get('alertThreshold')),
+      ownerId: ownerId || null,
+      // In a pool the key's own budget rests unchanged, ready for when it leaves.
+      budget: pooled ? (editing ? value.ownBudget : 100) : Number(f.get('budget')),
+      alertThreshold: pooled ? (editing ? value.ownAlertThreshold : 10) : Number(f.get('alertThreshold')),
       enabled: f.get('enabled') === 'on',
-      budgetNote: String(f.get('budgetNote') || '').trim() || undefined,
+      budgetNote: pooled ? undefined : String(f.get('budgetNote') || '').trim() || undefined,
     };
     await mutation.run(async () => {
-      await api(editing ? `/admin/keys/${value.id}` : '/admin/keys', editing ? 'PATCH' : 'POST', body);
+      let pool: string | null = pooled ? poolId : null;
+      if (pooled && newPool) {
+        const created = await api<QuotaPool>('/admin/pools', 'POST', {
+          ownerId,
+          name: String(f.get('poolName')),
+          currency,
+          budget: Number(f.get('poolBudget')),
+          alertThreshold: Number(f.get('poolThreshold')),
+          keyIds: [],
+        });
+        pool = created.id;
+      }
+      try {
+        await api(editing ? `/admin/keys/${value.id}` : '/admin/keys', editing ? 'PATCH' : 'POST', {
+          ...body,
+          poolId: pool,
+          ...(joining && mergeBudget ? { addBudgetToPool: true } : {}),
+        });
+      } catch (error) {
+        // Do not leave an empty pool behind when the key could not be saved into it.
+        if (newPool && pool) await api(`/admin/pools/${pool}`, 'DELETE').catch(() => undefined);
+        throw error;
+      }
       notify(editing ? 'Key 已更新' : 'Key 已登记');
       onSaved();
     });
@@ -265,10 +326,11 @@ function KeyEditor({
   return (
     <Modal title={editing ? '编辑 Key 与预算' : '登记 API Key'} onClose={onClose}>
       <Retry
-        error={accounts.error || users.error}
+        error={accounts.error || users.error || pools.error}
         reload={() => {
           void accounts.reload();
           void users.reload();
+          void pools.reload();
         }}
       />
       <form onSubmit={submit}>
@@ -333,7 +395,12 @@ function KeyEditor({
           归属人 <small>（选填，仅用于标注和告警里显示是谁的 Key）</small>
           <Select
             name="ownerId"
-            defaultValue={editing ? value.ownerId || '' : ''}
+            value={ownerId}
+            onChange={(id) => {
+              setOwnerId(id);
+              setPoolId('');
+              if (!id) setMode('own');
+            }}
             options={[
               { value: '', label: '不指定' },
               ...(users.data ?? [])
@@ -342,35 +409,143 @@ function KeyEditor({
             ]}
           />
         </label>
-        <div className="form-grid">
-          <label>
-            预算（{accounts.data?.find((a) => a.id === accountId)?.currency || '账号币种'}）
-            <NumberInput
-              name="budget"
-              increment={10}
-              min="0"
-              max="1000000000"
-              step="0.0001"
-              required
-              defaultValue={editing ? value.budget : 100}
-            />
-          </label>
-          <label>
-            低余额告警阈值
-            <NumberInput
-              name="alertThreshold"
-              increment={1}
-              min="0"
-              step="0.0001"
-              required
-              defaultValue={editing ? value.alertThreshold : 10}
-            />
-          </label>
+        <div className="label-text">额度来源</div>
+        <div className="segmented budget-mode" role="tablist" aria-label="额度来源">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'own'}
+            className={mode === 'own' ? 'selected' : ''}
+            onClick={() => setMode('own')}
+          >
+            独立预算
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={mode === 'pool'}
+            className={mode === 'pool' ? 'selected' : ''}
+            disabled={!ownerId}
+            title={ownerId ? undefined : '先选择归属人：额度池属于归属人'}
+            onClick={() => setMode('pool')}
+          >
+            使用额度池
+          </button>
         </div>
-        <label>
-          调整说明 <small>（选填，预算或阈值有变化时记入调整记录，例如「12 月追加 50 元」）</small>
-          <input name="budgetNote" maxLength={200} autoComplete="off" />
-        </label>
+        {mode === 'pool' && ownerId ? (
+          <>
+            <label>
+              额度池 <small>（与同一归属人、同币种的其他 Key 共用预算和低余额阈值）</small>
+              <Select
+                required
+                value={poolId}
+                placeholder={currency ? '请选择额度池' : '先选择所属官方账号'}
+                disabled={!currency}
+                onChange={setPoolId}
+                options={[
+                  ...choices.map((p) => ({
+                    value: p.id,
+                    label: `${p.name} · 剩余 ${money(p.remaining, p.currency)} / ${money(p.budget, p.currency)}`,
+                  })),
+                  { value: NEW_POOL, label: '+ 新建额度池' },
+                ]}
+              />
+            </label>
+            {newPool && (
+              <div className="form-grid">
+                <label>
+                  额度池名称
+                  <input name="poolName" required maxLength={80} placeholder="例如：研发共享" />
+                </label>
+                <label>
+                  池预算（{currency}）
+                  <NumberInput
+                    name="poolBudget"
+                    increment={10}
+                    min="0"
+                    max="1000000000"
+                    step="0.0001"
+                    required
+                    defaultValue={editing ? value.ownBudget : 100}
+                  />
+                </label>
+                <label>
+                  池低余额阈值
+                  <NumberInput
+                    name="poolThreshold"
+                    increment={1}
+                    min="0"
+                    step="0.0001"
+                    required
+                    defaultValue={editing ? value.ownAlertThreshold : 10}
+                  />
+                </label>
+              </div>
+            )}
+            {joining && editing && (
+              <div className="pool-join">
+                <p>
+                  加入后，本 Key 的已用 {money(value.keyUsed, value.currency)} 会计入池已用，池剩余{' '}
+                  {money(joining.remaining, joining.currency)} →{' '}
+                  {money(
+                    joining.remaining - value.keyUsed + (mergeBudget ? value.ownBudget : 0),
+                    joining.currency,
+                  )}
+                  。
+                </p>
+                {value.ownBudget > 0 && (
+                  <label className="checkbox">
+                    <input
+                      type="checkbox"
+                      checked={mergeBudget}
+                      onChange={(e) => setMergeBudget(e.currentTarget.checked)}
+                    />
+                    把本 Key 原有的预算 {money(value.ownBudget, value.currency)} 并入池预算（
+                    {money(joining.budget, joining.currency)} →{' '}
+                    {money(joining.budget + value.ownBudget, joining.currency)}）
+                  </label>
+                )}
+              </div>
+            )}
+            {editing && (
+              <small className="muted pool-rest">
+                这个 Key 自己的预算 {money(value.ownBudget, value.currency)} 暂不生效，切回独立预算后恢复。
+              </small>
+            )}
+          </>
+        ) : (
+          <>
+            <div className="form-grid">
+              <label>
+                预算（{currency || '账号币种'}）
+                <NumberInput
+                  name="budget"
+                  increment={10}
+                  min="0"
+                  max="1000000000"
+                  step="0.0001"
+                  required
+                  defaultValue={editing ? value.ownBudget : 100}
+                />
+              </label>
+              <label>
+                低余额告警阈值
+                <NumberInput
+                  name="alertThreshold"
+                  increment={1}
+                  min="0"
+                  step="0.0001"
+                  required
+                  defaultValue={editing ? value.ownAlertThreshold : 10}
+                />
+              </label>
+            </div>
+            <label>
+              调整说明 <small>（选填，预算或阈值有变化时记入调整记录，例如「12 月追加 50 元」）</small>
+              <input name="budgetNote" maxLength={200} autoComplete="off" />
+            </label>
+          </>
+        )}
         <label className="checkbox">
           <input type="checkbox" name="enabled" defaultChecked={editing ? value.enabled : true} />
           启用该 Key 的监控与告警（不影响官方 Key 可用性）
@@ -380,7 +555,10 @@ function KeyEditor({
           <button type="button" onClick={onClose}>
             取消
           </button>
-          <button className="primary" disabled={mutation.busy || !accounts.data || !users.data}>
+          <button
+            className="primary"
+            disabled={mutation.busy || !accounts.data || !users.data || !pools.data}
+          >
             {mutation.busy ? '保存中…' : '保存 Key'}
           </button>
         </div>
@@ -388,11 +566,23 @@ function KeyEditor({
     </Modal>
   );
 }
-function BudgetHistory({ apiKey, onClose }: { apiKey: ApiKey; onClose: () => void }) {
-  const history = useResource<BudgetChange[]>(`/admin/keys/${apiKey.id}/budget-history`);
-  const amount = (value: number | null) => (value === null ? '—' : money(value, apiKey.currency));
+/** A key's or a pool's budget changes, with keys joining and leaving pools. */
+export function BudgetHistory({
+  title,
+  path,
+  currency,
+  onClose,
+}: {
+  title: string;
+  path: string;
+  currency: string;
+  onClose: () => void;
+}) {
+  const history = useResource<BudgetChange[]>(path);
+  const amount = (value: number | null) => (value === null ? '—' : money(value, currency));
+  const pool = path.startsWith('/admin/pools/');
   return (
-    <Modal title={`预算调整记录 · ${apiKey.name}`} onClose={onClose}>
+    <Modal title={title} onClose={onClose}>
       <Retry error={history.error} reload={history.reload} />
       {history.loading && !history.data ? (
         <Loading />
@@ -402,18 +592,24 @@ function BudgetHistory({ apiKey, onClose }: { apiKey: ApiKey; onClose: () => voi
             <li key={change.id}>
               <div className="row-between">
                 <strong>
-                  {change.oldBudget === null
-                    ? `登记，预算 ${amount(change.newBudget)}`
-                    : change.oldBudget === change.newBudget
-                      ? `预算不变 ${amount(change.newBudget)}`
-                      : `预算 ${amount(change.oldBudget)} → ${amount(change.newBudget)}`}
+                  {change.membership
+                    ? pool
+                      ? `「${change.membership.keyName}」${change.membership.action === 'join' ? '加入' : '移出'}额度池`
+                      : `${change.membership.action === 'join' ? '加入' : '移出'}额度池「${change.membership.poolName}」`
+                    : change.oldBudget === null
+                      ? `${pool ? '创建' : '登记'}，预算 ${amount(change.newBudget)}`
+                      : change.oldBudget === change.newBudget
+                        ? `预算不变 ${amount(change.newBudget)}`
+                        : `预算 ${amount(change.oldBudget)} → ${amount(change.newBudget)}`}
                 </strong>
                 <span className="muted small">{dateTime(change.createdAt)}</span>
               </div>
               <div className="muted small">
-                {change.oldThreshold !== null && change.oldThreshold !== change.newThreshold
-                  ? `低余额阈值 ${amount(change.oldThreshold)} → ${amount(change.newThreshold)} · `
-                  : `低余额阈值 ${amount(change.newThreshold)} · `}
+                {change.membership
+                  ? `池预算 ${amount(change.newBudget)} · 低余额阈值 ${amount(change.newThreshold)} · `
+                  : change.oldThreshold !== null && change.oldThreshold !== change.newThreshold
+                    ? `低余额阈值 ${amount(change.oldThreshold)} → ${amount(change.newThreshold)} · `
+                    : `低余额阈值 ${amount(change.newThreshold)} · `}
                 操作人 {change.actor}
               </div>
               {change.note && <p className="budget-history-note">{change.note}</p>}
@@ -421,7 +617,14 @@ function BudgetHistory({ apiKey, onClose }: { apiKey: ApiKey; onClose: () => voi
           ))}
         </ol>
       ) : (
-        <Empty title="还没有调整记录" text="从这个版本开始，登记 Key 和修改预算或阈值都会记录在这里。" />
+        <Empty
+          title="还没有调整记录"
+          text={
+            pool
+              ? '修改池预算、阈值或成员后会记录在这里。'
+              : '从这个版本开始，登记 Key 和修改预算或阈值都会记录在这里。'
+          }
+        />
       )}
       <div className="form-actions">
         <button onClick={onClose}>关闭</button>

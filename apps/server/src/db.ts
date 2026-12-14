@@ -75,6 +75,24 @@ CREATE TABLE IF NOT EXISTS budget_changes (
  note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_budget_changes_key ON budget_changes(key_id, created_at);
+-- 额度池: one budget shared by several keys of the same owner and currency (api_keys.pool_id).
+CREATE TABLE IF NOT EXISTS quota_pools (
+ id TEXT PRIMARY KEY, owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+ name TEXT NOT NULL, currency TEXT NOT NULL, budget INTEGER NOT NULL DEFAULT 0,
+ alert_threshold INTEGER NOT NULL DEFAULT 0, last_alert_at TEXT, last_alert_remaining INTEGER,
+ created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pool_owner ON quota_pools(owner_id);
+-- History of a pool: budget/threshold changes and keys joining or leaving. No foreign keys, so a key's
+-- join/leave entries outlive the pool and the pool's entries outlive its keys.
+CREATE TABLE IF NOT EXISTS pool_budget_changes (
+ id TEXT PRIMARY KEY, pool_id TEXT NOT NULL, pool_name TEXT NOT NULL,
+ action TEXT NOT NULL CHECK(action IN ('budget','join','leave')), key_id TEXT, key_name TEXT,
+ actor TEXT NOT NULL, old_budget INTEGER, new_budget INTEGER NOT NULL, old_threshold INTEGER,
+ new_threshold INTEGER NOT NULL, note TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_pool_changes_pool ON pool_budget_changes(pool_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_pool_changes_key ON pool_budget_changes(key_id, created_at);
 CREATE TABLE IF NOT EXISTS access_tokens (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE,
  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, created_at TEXT NOT NULL, last_used_at TEXT
@@ -87,6 +105,9 @@ function addColumn(table: string, column: string, definition: string): void {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
 }
 addColumn('accounts', 'sync_error_kind', 'TEXT');
+// Set: the key draws on this pool and its own budget / alert threshold rest until it leaves.
+addColumn('api_keys', 'pool_id', 'TEXT REFERENCES quota_pools(id) ON DELETE SET NULL');
+db.exec('CREATE INDEX IF NOT EXISTS idx_key_pool ON api_keys(pool_id)');
 chmodSync(config.database, 0o600);
 export function getSetting<T>(key: string, fallback: T): T {
   const row = db.prepare('SELECT value FROM settings WHERE key=?').get(key) as { value: string } | undefined;
@@ -152,6 +173,7 @@ export interface KeyRow {
   masked_key: string;
   owner_id: string | null;
   budget: number;
+  pool_id: string | null;
   enabled: number;
   alert_threshold: number;
   last_alert_at: string | null;
@@ -162,5 +184,25 @@ export interface KeyRow {
   currency: string;
   tracking_from: string;
   owner_name: string | null;
+  /** This key's own ledger spending. */
+  used: number;
+  pool_name: string | null;
+  pool_budget: number | null;
+  pool_threshold: number | null;
+  /** Ledger spending of every key in the pool. */
+  pool_used: number | null;
+  pool_keys: number | null;
+}
+export interface PoolRow {
+  id: string;
+  owner_id: string;
+  name: string;
+  currency: string;
+  budget: number;
+  alert_threshold: number;
+  last_alert_at: string | null;
+  last_alert_remaining: number | null;
+  created_at: string;
+  owner_name: string;
   used: number;
 }

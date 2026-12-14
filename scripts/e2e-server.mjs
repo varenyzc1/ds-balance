@@ -23,5 +23,7 @@ Object.assign(process.env, {
   PUBLIC_ORIGIN: '',
   COOKIE_SECURE: 'false',
   ENCRYPTION_KEY: '',
+  // The whole suite comes from one IP within a minute; the default 300 requests would cut it short.
+  API_RATE_LIMIT: '3000',
 });
 await import(path.join(root, 'apps/server/dist/index.js'));

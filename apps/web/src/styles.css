@@ -3259,3 +3259,124 @@ label.portal-remember {
   opacity: 0.35;
   background: transparent;
 }
+/* 额度池 */
+.pool-pill {
+  margin-bottom: 6px;
+}
+.budget-cell .pool-pill {
+  display: table;
+}
+.budget-cell small.block {
+  display: block;
+  margin-top: 2px;
+}
+.modal .pool-rest {
+  display: block;
+  margin: -6px 0 14px;
+}
+.budget-mode {
+  display: inline-flex;
+  margin: 8px 0 17px;
+}
+.budget-mode button:disabled {
+  opacity: 0.45;
+}
+.pool-list {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 230px;
+}
+.pool-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  width: 100%;
+  max-width: 300px;
+  padding: 10px 12px;
+  text-align: left;
+  font-size: 11px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: none;
+  color: inherit;
+}
+.pool-card:hover {
+  border-color: var(--primary);
+}
+.pool-card .progress {
+  margin: 2px 0;
+}
+.pool-keys {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  max-height: 240px;
+  overflow: auto;
+}
+.pool-keys .checkbox {
+  align-items: flex-start;
+  gap: 10px;
+  margin: 0;
+  padding: 6px 0;
+}
+.pool-keys .checkbox input {
+  margin-top: 2px;
+  flex: none;
+}
+.pool-keys .checkbox span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.form-actions .spacer {
+  flex: 1;
+}
+.confirm-inline {
+  margin-top: 20px;
+  padding: 14px 16px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.confirm-inline p {
+  margin: 0;
+  font-size: 12px;
+}
+.confirm-inline .form-actions {
+  margin-top: 12px;
+}
+.key-overview .pool-members {
+  margin-top: 6px;
+}
+.pool-join {
+  margin: 4px 0 14px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  background: var(--primary-soft);
+  font-size: 12px;
+}
+.pool-join p {
+  margin: 0 0 8px;
+}
+.pool-join p:last-child {
+  margin-bottom: 0;
+}
+.pool-join .checkbox {
+  gap: 8px;
+  margin: 0;
+}
+.pool-join button {
+  min-height: 30px;
+  font-size: 11px;
+}
+.modal .forecast-line + .label-text {
+  display: block;
+  margin-top: 14px;
+}

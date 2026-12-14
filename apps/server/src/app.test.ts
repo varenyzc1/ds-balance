@@ -1579,3 +1579,184 @@ test('browser-extension tokens reach only the extension routes, without cookies 
     .expect(200);
   await ext.get('/api/admin/keys').set(bearer).expect(401);
 });
+
+test('an owner’s keys can share a quota pool, and leave it for their own budgets again', async () => {
+  const { encrypt } = await import('./security.js');
+  const csrf = { 'X-CSRF-Token': adminCsrf };
+  const account = (id: string, currency: string) =>
+    db
+      .prepare(
+        `INSERT INTO accounts (id,name,api_key,user_token,masked_key,tracking_from,currency,last_sync_at,sync_status,created_at)
+         VALUES (?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .run(
+        id,
+        `池账号 ${currency}`,
+        encrypt(''),
+        encrypt(''),
+        '用户 Token 接入',
+        addDays(today, -20),
+        currency,
+        new Date().toISOString(),
+        'ok',
+        new Date().toISOString(),
+      );
+  account('acct-pool-cny', 'CNY');
+  account('acct-pool-usd', 'USD');
+  const owner = (await admin.post('/api/admin/users').set(csrf).send({ displayName: '池主' }).expect(201))
+    .body.id as string;
+  const other = (await admin.post('/api/admin/users').set(csrf).send({ displayName: '旁人' }).expect(201))
+    .body.id as string;
+  const key = async (name: string, accountId: string, ownerId: string, budget: number) =>
+    (
+      await admin
+        .post('/api/admin/keys')
+        .set(csrf)
+        .send({ accountId, name, officialKeyName: name, ownerId, budget, alertThreshold: 5 })
+        .expect(201)
+    ).body.id as string;
+  const a = await key('池 A', 'acct-pool-cny', owner, 30);
+  const b = await key('池 B', 'acct-pool-cny', owner, 20);
+  const solo = await key('独立 C', 'acct-pool-cny', owner, 40);
+  const usd = await key('池 USD', 'acct-pool-usd', owner, 10);
+  const foreign = await key('旁人 Key', 'acct-pool-cny', other, 10);
+  const usage = db.prepare(
+    'INSERT INTO usage_daily (key_id,date,cost,input_tokens,output_tokens,cache_hit_tokens,requests) VALUES (?,?,?,?,?,?,?)',
+  );
+  for (let day = 7; day >= 1; day--) {
+    usage.run(a, addDays(today, -day), 3_000_000, 10, 10, 0, 1);
+    usage.run(b, addDays(today, -day), 1_000_000, 10, 10, 0, 1);
+  }
+  db.prepare('UPDATE api_keys SET last_sync_at=? WHERE id IN (?,?,?)').run(
+    new Date().toISOString(),
+    a,
+    b,
+    solo,
+  );
+
+  // Only the owner's keys in the pool's currency can join.
+  const create = (keyIds: string[]) =>
+    admin
+      .post('/api/admin/pools')
+      .set(csrf)
+      .send({ ownerId: owner, name: '研发共享', currency: 'CNY', budget: 100, alertThreshold: 10, keyIds });
+  assert.match((await create([a, usd]).expect(400)).body.error, /USD/);
+  assert.match((await create([a, foreign]).expect(400)).body.error, /不属于/);
+  assert.equal((await admin.get('/api/admin/pools')).body.length, 0, 'a refused pool is not half-made');
+  const pool = (await create([a, b]).expect(201)).body;
+  assert.equal(pool.used, 28);
+  assert.equal(pool.remaining, 72);
+  assert.deepEqual(
+    pool.keys.map((k: { name: string; used: number }) => [k.name, k.used]),
+    [
+      ['池 A', 21],
+      ['池 B', 7],
+    ],
+  );
+  // 4 a day for both keys together: 72 left lasts 18 days.
+  assert.equal(pool.forecast.dailyAverage, 4);
+  assert.equal(pool.forecast.daysLeft, 18);
+
+  // Keys in the pool spend against it; their own budgets rest. A key outside keeps its own.
+  const keyA = await adminKey(a);
+  assert.deepEqual(
+    [keyA.budget, keyA.used, keyA.remaining, keyA.alertThreshold, keyA.keyUsed, keyA.ownBudget],
+    [100, 28, 72, 10, 21, 30],
+  );
+  assert.deepEqual(keyA.pool, { id: pool.id, name: '研发共享', keyCount: 2 });
+  assert.equal(keyA.forecast.daysLeft, 18);
+  const soloKey = await adminKey(solo);
+  assert.equal(soloKey.pool, null);
+  assert.equal(soloKey.budget, 40);
+
+  // The portal shows the pool's figures and how many keys share it, not the other keys.
+  db.prepare('UPDATE api_keys SET key_hash=? WHERE id=?').run(fingerprint('sk-pool-member-a-secret'), a);
+  const lookup = (
+    await supertest(app)
+      .post('/api/portal/lookup')
+      .send({ apiKeys: ['sk-pool-member-a-secret'] })
+      .expect(200)
+  ).body;
+  assert.equal(lookup.keys[0].remaining, 72);
+  assert.equal(lookup.keys[0].keyUsed, 21);
+  assert.deepEqual(lookup.keys[0].pool, { id: pool.id, name: '研发共享', keyCount: 2 });
+  assert.ok(!JSON.stringify(lookup).includes('池 B'));
+
+  // A key moves in through its own editor; another owner's pool is refused.
+  await admin.patch(`/api/admin/keys/${foreign}`).set(csrf).send({ poolId: pool.id }).expect(400);
+  await admin.patch(`/api/admin/keys/${solo}`).set(csrf).send({ poolId: pool.id }).expect(200);
+  assert.equal((await adminKey(a)).pool.keyCount, 3);
+
+  // Low pool balance: one alert for the pool, not one per key.
+  db.prepare('UPDATE usage_daily SET cost=? WHERE key_id=? AND date=?').run(
+    80_000_000,
+    a,
+    addDays(today, -1),
+  );
+  const settings = (await admin.get('/api/admin/notifications').expect(200)).body;
+  await admin
+    .put('/api/admin/notifications')
+    .set(csrf)
+    .send({ ...settings, enabled: true, appSecret: undefined })
+    .expect(200);
+  db.prepare('UPDATE api_keys SET last_alert_at=? WHERE pool_id IS NULL').run(new Date().toISOString());
+  const before = sent;
+  await checkBalanceAlerts();
+  assert.equal(sent, before + 1);
+  const card = JSON.stringify(lastCard);
+  assert.match(card, /额度池「研发共享」/);
+  assert.equal(card.match(/额度池「研发共享」/g)!.length, 1);
+  await checkBalanceAlerts();
+  assert.equal(sent, before + 1, 'a pool is alerted at most once a day');
+
+  // A new owner takes the key out of the pool; deleting the pool restores the others' own budgets.
+  await admin.patch(`/api/admin/keys/${b}`).set(csrf).send({ ownerId: other }).expect(200);
+  assert.equal((await adminKey(b)).pool, null);
+  assert.equal((await adminKey(b)).budget, 20);
+  const history = (await admin.get(`/api/admin/keys/${b}/budget-history`).expect(200)).body;
+  assert.deepEqual(
+    history
+      .filter((h: { membership?: unknown }) => h.membership)
+      .map((h: { membership: { action: string }; note: string }) => [h.membership.action, h.note]),
+    [
+      ['leave', '更换归属人'],
+      ['join', ''],
+    ],
+  );
+  await admin
+    .patch(`/api/admin/pools/${pool.id}`)
+    .set(csrf)
+    .send({ budget: 200, budgetNote: '追加' })
+    .expect(200);
+  const poolHistory = (await admin.get(`/api/admin/pools/${pool.id}/budget-history`).expect(200)).body;
+  assert.equal(poolHistory[0].newBudget, 200);
+  assert.equal(poolHistory[0].note, '追加');
+  assert.equal(poolHistory.at(-1).oldBudget, null);
+  // Joining with its budget moves the key's own budget into the pool, once.
+  const extra = await key('并入 D', 'acct-pool-cny', owner, 15);
+  const join = { poolId: pool.id, addBudgetToPool: true };
+  await admin.patch(`/api/admin/keys/${extra}`).set(csrf).send(join).expect(200);
+  await admin.patch(`/api/admin/keys/${extra}`).set(csrf).send(join).expect(200);
+  const grown = await adminKey(extra);
+  assert.equal(grown.budget, 215, 'already in the pool: nothing is added twice');
+  assert.equal(grown.ownBudget, 15, 'the key keeps its own budget for when it leaves');
+  const merged = (await admin.get(`/api/admin/pools/${pool.id}/budget-history`).expect(200)).body[0];
+  assert.deepEqual([merged.oldBudget, merged.newBudget], [200, 215]);
+  assert.match(merged.note, /「并入 D」加入，并入它原有的预算 15 CNY/);
+  await admin.patch(`/api/admin/pools/${pool.id}`).set(csrf).send({ currency: 'USD' }).expect(400);
+  const { sendDailyReport } = await import('./notifications.js');
+  await sendDailyReport();
+  const daily = JSON.stringify(lastCard);
+  assert.equal(daily.match(/额度池「研发共享」/g)!.length, 1, 'a pool is one entry in the daily report');
+  assert.match(daily, /各 Key 昨日消费/);
+  await admin.delete(`/api/admin/users/${owner}`).set(csrf).expect(200);
+  assert.equal((await admin.get('/api/admin/pools')).body.length, 0);
+  const freed = await adminKey(a);
+  assert.equal(freed.pool, null);
+  assert.equal(freed.budget, 30);
+  await admin
+    .put('/api/admin/notifications')
+    .set(csrf)
+    .send({ ...settings, appSecret: undefined })
+    .expect(200);
+});

@@ -28,7 +28,10 @@ import type {
   PortalNotifier,
   PortalNotifierInput,
   PortalNotifierState,
+  PoolInput,
+  PoolRef,
   PreviousPeriod,
+  QuotaPool,
   SessionResponse,
   SyncResult,
   UsagePoint,
@@ -38,7 +41,7 @@ import type {
 
 export const DEMO_KEYS = [0, 1, 2, 3].map((i) => `sk-demo-key-${i}-for-preview-only`);
 const STATE_KEY = 'ds-balance.demo.state';
-const STATE_VERSION = 1;
+const STATE_VERSION = 2;
 const ADMIN = { username: 'admin', password: 'DemoAdmin2026!' };
 
 // ---------- dates ----------
@@ -87,6 +90,8 @@ interface KeyRow {
   keyHash: string | null;
   maskedKey: string;
   ownerId: string | null;
+  /** The pool the key draws on; its own budget and threshold rest meanwhile. */
+  poolId: string | null;
   budget: number;
   alertThreshold: number;
   enabled: boolean;
@@ -98,6 +103,19 @@ interface KeyRow {
 interface BudgetRow extends BudgetChange {
   keyId: string;
 }
+interface PoolRow {
+  id: string;
+  ownerId: string;
+  name: string;
+  currency: string;
+  budget: number;
+  alertThreshold: number;
+  createdAt: string;
+}
+interface PoolChangeRow extends BudgetChange {
+  poolId: string;
+  keyId: string | null;
+}
 interface State {
   version: number;
   loggedIn: boolean;
@@ -105,6 +123,8 @@ interface State {
   accounts: AccountRow[];
   keys: KeyRow[];
   budgets: BudgetRow[];
+  pools: PoolRow[];
+  poolChanges: PoolChangeRow[];
   notifications: NotificationSettings;
   logs: NotificationLog[];
   audit: AuditEntry[];
@@ -197,6 +217,7 @@ function seed(): State {
       keyHash: raw ? keyFingerprint(raw) : null,
       maskedKey: raw ? `sk-••••000${i}` : 'sk-abc1****9f2e',
       ownerId: def.owner?.id ?? null,
+      poolId: null,
       budget: def.budget,
       alertThreshold: def.threshold,
       enabled: true,
@@ -228,6 +249,46 @@ function seed(): State {
     note: '本季度新增两个编程项目，预算上调',
     createdAt: isoAgo(60 * 24 * 20),
   });
+  // 林合伙人's two keys share one pool; the others keep their own budgets.
+  const sharedPool: PoolRow = {
+    id: uid(),
+    ownerId: partner.id,
+    name: '合伙人共享',
+    currency: 'CNY',
+    budget: 500,
+    alertThreshold: 50,
+    createdAt: isoAgo(60 * 24 * 15),
+  };
+  const poolChanges: PoolChangeRow[] = [
+    {
+      id: uid(),
+      poolId: sharedPool.id,
+      keyId: null,
+      actor: 'admin',
+      oldBudget: null,
+      newBudget: 500,
+      oldThreshold: null,
+      newThreshold: 50,
+      note: '两个 Key 合并成一份预算',
+      createdAt: sharedPool.createdAt,
+    },
+  ];
+  for (const key of keys.slice(0, 2)) {
+    key.poolId = sharedPool.id;
+    poolChanges.push({
+      id: uid(),
+      poolId: sharedPool.id,
+      keyId: key.id,
+      actor: 'admin',
+      oldBudget: 500,
+      newBudget: 500,
+      oldThreshold: 50,
+      newThreshold: 50,
+      note: '',
+      createdAt: sharedPool.createdAt,
+      membership: { action: 'join', poolName: sharedPool.name, keyName: key.name },
+    });
+  }
   const log = (kind: string, status: string, message: string, minutes: number): NotificationLog => ({
     id: uid(),
     kind,
@@ -249,6 +310,8 @@ function seed(): State {
     accounts,
     keys,
     budgets,
+    pools: [sharedPool],
+    poolChanges,
     notifications: {
       enabled: true,
       domain: 'feishu',
@@ -407,8 +470,8 @@ function publicAccount(row: AccountRow): Account {
     createdAt: row.createdAt,
   };
 }
-function forecast(key: KeyRow): KeyForecast | null {
-  if (key.budget <= 0) return null;
+/** Average daily spending over the last 7 complete days inside the key's accounting period. */
+function pace(key: KeyRow): { average: number; days: number } {
   const end = today();
   const yesterday = addDays(end, -1);
   const windowStart = addDays(end, -7);
@@ -418,19 +481,46 @@ function forecast(key: KeyRow): KeyForecast | null {
   const sum = records(key)
     .filter((r) => r.date >= windowStart && r.date <= yesterday)
     .reduce((n, r) => n + r.cost, 0);
-  const average = days ? sum / days : 0;
-  const remaining = key.budget - used(key);
+  return { average: days ? sum / days : 0, days };
+}
+function forecastOf(remaining: number, average: number, days: number): KeyForecast {
   const daysLeft = remaining <= 0 ? 0 : average > 0 ? Math.floor(remaining / average) : null;
   return {
     dailyAverage: r6(average),
     days,
     daysLeft,
-    exhaustDate: daysLeft ? addDays(end, daysLeft) : null,
+    exhaustDate: daysLeft ? addDays(today(), daysLeft) : null,
   };
+}
+const poolKeys = (pool: PoolRow) => state.keys.filter((k) => k.poolId === pool.id);
+const poolUsed = (pool: PoolRow) => r6(poolKeys(pool).reduce((n, k) => n + used(k), 0));
+function poolForecast(pool: PoolRow): KeyForecast | null {
+  if (pool.budget <= 0) return null;
+  const paces = poolKeys(pool).map(pace);
+  return forecastOf(
+    pool.budget - poolUsed(pool),
+    paces.reduce((n, p) => n + p.average, 0),
+    Math.max(0, ...paces.map((p) => p.days)),
+  );
+}
+const poolOf = (key: KeyRow) => (key.poolId ? state.pools.find((p) => p.id === key.poolId) : undefined);
+function forecast(key: KeyRow): KeyForecast | null {
+  const pool = poolOf(key);
+  if (pool) return poolForecast(pool);
+  if (key.budget <= 0) return null;
+  const p = pace(key);
+  return forecastOf(key.budget - used(key), p.average, p.days);
+}
+function poolRef(key: KeyRow): PoolRef | null {
+  const pool = poolOf(key);
+  return pool ? { id: pool.id, name: pool.name, keyCount: poolKeys(pool).length } : null;
 }
 function publicKey(key: KeyRow): ApiKey {
   const account = accountOf(key);
-  const spent = used(key);
+  const own = used(key);
+  const pool = poolOf(key);
+  const budget = pool ? pool.budget : key.budget;
+  const spent = pool ? poolUsed(pool) : own;
   return {
     id: key.id,
     accountId: key.accountId,
@@ -440,16 +530,37 @@ function publicKey(key: KeyRow): ApiKey {
     maskedKey: key.maskedKey,
     ownerId: key.ownerId,
     ownerName: state.users.find((u) => u.id === key.ownerId)?.displayName ?? null,
-    budget: key.budget,
+    budget,
     used: spent,
-    remaining: r6(key.budget - spent),
+    remaining: r6(budget - spent),
     currency: account.currency,
     enabled: key.enabled,
-    alertThreshold: key.alertThreshold,
+    alertThreshold: pool ? pool.alertThreshold : key.alertThreshold,
+    ownBudget: key.budget,
+    ownAlertThreshold: key.alertThreshold,
+    keyUsed: own,
+    pool: poolRef(key),
     lastSyncAt: key.lastSyncAt,
     createdAt: key.createdAt,
     portalStatus: key.keyHash ? 'linked' : /^.{6}\*{4}.{4}$/.test(key.maskedKey) ? 'auto' : 'manual',
     forecast: forecast(key),
+  };
+}
+function publicPool(pool: PoolRow): QuotaPool {
+  const spent = poolUsed(pool);
+  return {
+    id: pool.id,
+    ownerId: pool.ownerId,
+    ownerName: state.users.find((u) => u.id === pool.ownerId)?.displayName ?? '',
+    name: pool.name,
+    currency: pool.currency,
+    budget: pool.budget,
+    used: spent,
+    remaining: r6(pool.budget - spent),
+    alertThreshold: pool.alertThreshold,
+    keys: poolKeys(pool).map((k) => ({ id: k.id, name: k.name, maskedKey: k.maskedKey, used: used(k) })),
+    forecast: poolForecast(pool),
+    createdAt: pool.createdAt,
   };
 }
 const sortedKeys = () => [...state.keys].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
@@ -466,6 +577,8 @@ function portalKey(key: KeyRow): PortalKey {
     trackingFrom: trackingFrom(accountOf(key)),
     lastSyncAt: p.lastSyncAt,
     forecast: p.forecast,
+    keyUsed: p.keyUsed,
+    pool: p.pool,
   };
 }
 
@@ -971,10 +1084,144 @@ route('POST', '/admin/sync', () => state.accounts.map(sync));
 route('GET', '/admin/keys', () => sortedKeys().map(publicKey));
 route('GET', '/admin/keys/:id/budget-history', ({ params }) => {
   const key = getKey(params[0]!);
-  return state.budgets
-    .filter((b) => b.keyId === key.id)
+  return [
+    ...state.budgets.filter((b) => b.keyId === key.id).map(({ keyId: _keyId, ...change }) => change),
+    ...state.poolChanges
+      .filter((c) => c.keyId === key.id && c.membership)
+      .map(({ poolId: _poolId, keyId: _keyId, ...change }) => change),
+  ].sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+});
+// pools
+function getPool(id: string): PoolRow {
+  const pool = state.pools.find((p) => p.id === id);
+  if (!pool) throw new HttpError(404, '额度池不存在');
+  return pool;
+}
+function setKeyPool(key: KeyRow, poolId: string | null, note = '') {
+  if (key.poolId === poolId) return;
+  const record = (pool: PoolRow, action: 'join' | 'leave') =>
+    state.poolChanges.push({
+      id: uid(),
+      poolId: pool.id,
+      keyId: key.id,
+      actor: 'admin',
+      oldBudget: pool.budget,
+      newBudget: pool.budget,
+      oldThreshold: pool.alertThreshold,
+      newThreshold: pool.alertThreshold,
+      note,
+      createdAt: new Date().toISOString(),
+      membership: { action, poolName: pool.name, keyName: key.name },
+    });
+  const old = poolOf(key);
+  if (old) record(old, 'leave');
+  key.poolId = poolId;
+  if (poolId) record(getPool(poolId), 'join');
+}
+function verifyPool(poolId: string, ownerId: string | null, currency: string) {
+  const pool = getPool(poolId);
+  if (pool.ownerId !== ownerId)
+    throw new HttpError(400, `额度池「${pool.name}」属于其他归属人，Key 的归属人需相同`);
+  if (pool.currency !== currency)
+    throw new HttpError(400, `额度池「${pool.name}」按 ${pool.currency} 记账，与这个 Key 的币种不同`);
+}
+function setPoolKeys(pool: PoolRow, keyIds: string[]) {
+  const wanted = new Set(keyIds);
+  for (const id of wanted) {
+    const key = getKey(id);
+    if (key.ownerId !== pool.ownerId) throw new HttpError(400, `「${key.name}」不属于这个归属人`);
+    if (accountOf(key).currency !== pool.currency)
+      throw new HttpError(
+        400,
+        `「${key.name}」按 ${accountOf(key).currency} 记账，额度池是 ${pool.currency}`,
+      );
+  }
+  for (const key of state.keys) {
+    if (key.poolId === pool.id && !wanted.has(key.id)) setKeyPool(key, null);
+    else if (wanted.has(key.id)) setKeyPool(key, pool.id);
+  }
+}
+function recordPool(pool: PoolRow, old: { budget: number; threshold: number } | null, note?: string) {
+  if (old && old.budget === pool.budget && old.threshold === pool.alertThreshold) return;
+  state.poolChanges.push({
+    id: uid(),
+    poolId: pool.id,
+    keyId: null,
+    actor: 'admin',
+    oldBudget: old?.budget ?? null,
+    newBudget: pool.budget,
+    oldThreshold: old?.threshold ?? null,
+    newThreshold: pool.alertThreshold,
+    note: note?.trim() || '',
+    createdAt: new Date().toISOString(),
+  });
+}
+function deletePool(pool: PoolRow, note: string) {
+  for (const key of poolKeys(pool)) setKeyPool(key, null, note);
+  state.pools = state.pools.filter((p) => p !== pool);
+}
+route('GET', '/admin/pools', () => state.pools.map(publicPool));
+route('GET', '/admin/pools/:id/budget-history', ({ params }) => {
+  const pool = getPool(params[0]!);
+  return state.poolChanges
+    .filter((c) => c.poolId === pool.id)
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
-    .map(({ keyId: _keyId, ...change }) => change);
+    .map(({ poolId: _poolId, keyId: _keyId, ...change }) => change);
+});
+route('POST', '/admin/pools', ({ body }) => {
+  const input = body as unknown as PoolInput;
+  if (!state.users.some((u) => u.id === input.ownerId && u.role === 'user'))
+    throw new HttpError(404, '归属人不存在');
+  if (!input.name?.trim()) throw new HttpError(400, '请填写名称');
+  const pool: PoolRow = {
+    id: uid(),
+    ownerId: input.ownerId,
+    name: input.name.trim(),
+    currency: input.currency,
+    budget: Number(input.budget) || 0,
+    alertThreshold: Number(input.alertThreshold) || 0,
+    createdAt: new Date().toISOString(),
+  };
+  state.pools.push(pool);
+  try {
+    setPoolKeys(pool, input.keyIds ?? []);
+  } catch (error) {
+    state.pools = state.pools.filter((p) => p !== pool);
+    throw error;
+  }
+  recordPool(pool, null, input.budgetNote);
+  audit('create_pool', pool.name);
+  return publicPool(pool);
+});
+route('PATCH', '/admin/pools/:id', ({ params, body }) => {
+  const pool = getPool(params[0]!);
+  const input = body as Partial<PoolInput>;
+  const old = { budget: pool.budget, threshold: pool.alertThreshold };
+  if (input.currency && input.currency !== pool.currency && poolKeys(pool).length && !input.keyIds)
+    throw new HttpError(400, '额度池里还有 Key，不能更换币种');
+  if (input.keyIds) {
+    const currency = pool.currency;
+    pool.currency = input.currency ?? pool.currency;
+    try {
+      setPoolKeys(pool, input.keyIds);
+    } catch (error) {
+      pool.currency = currency;
+      throw error;
+    }
+  }
+  if (input.name) pool.name = input.name.trim();
+  if (input.currency) pool.currency = input.currency;
+  if (input.budget !== undefined) pool.budget = Number(input.budget);
+  if (input.alertThreshold !== undefined) pool.alertThreshold = Number(input.alertThreshold);
+  recordPool(pool, old, input.budgetNote);
+  audit('update_pool', pool.name);
+  return publicPool(pool);
+});
+route('DELETE', '/admin/pools/:id', ({ params }) => {
+  const pool = getPool(params[0]!);
+  deletePool(pool, '额度池已删除');
+  audit('delete_pool', pool.name);
+  return { ok: true };
 });
 function bind(input: Partial<KeyInput>): { hash: string; masked: string } | null {
   if (input.apiKeyHash) return { hash: input.apiKeyHash, masked: maskFrom(input.apiKeyMask) };
@@ -1011,6 +1258,7 @@ route('POST', '/admin/keys', ({ body }) => {
     keyHash: bound?.hash ?? null,
     maskedKey: bound?.masked ?? '未提供完整 key',
     ownerId: input.ownerId || null,
+    poolId: null,
     budget: Number(input.budget) || 0,
     alertThreshold: input.alertThreshold ?? 10,
     enabled: input.enabled !== false,
@@ -1018,8 +1266,10 @@ route('POST', '/admin/keys', ({ body }) => {
     lastSyncAt: null,
     createdAt: new Date().toISOString(),
   };
+  if (input.poolId) verifyPool(input.poolId, key.ownerId, getAccount(key.accountId).currency);
   state.keys.push(key);
   recordBudget(key, null, input.budgetNote);
+  if (input.poolId) setKeyPool(key, input.poolId);
   audit('create_key', key.name);
   return publicKey(key);
 });
@@ -1036,9 +1286,26 @@ route('PATCH', '/admin/keys/:id', ({ params, body }) => {
     key.keyHash = bound.hash;
     key.maskedKey = bound.masked;
   }
-  if (input.ownerId !== undefined) key.ownerId = input.ownerId || null;
+  const ownerId = input.ownerId === undefined ? key.ownerId : input.ownerId || null;
+  const poolId =
+    input.poolId !== undefined ? input.poolId || null : ownerId === key.ownerId ? key.poolId : null;
+  if (poolId && (poolId !== key.poolId || ownerId !== key.ownerId))
+    verifyPool(poolId, ownerId, accountOf(key).currency);
+  const ownerChanged = ownerId !== key.ownerId;
+  const joining = poolId && poolId !== key.poolId ? getPool(poolId) : null;
+  key.ownerId = ownerId;
+  setKeyPool(key, poolId, ownerChanged && !poolId ? '更换归属人' : '');
   if (input.budget !== undefined) key.budget = Number(input.budget);
   if (input.alertThreshold !== undefined) key.alertThreshold = Number(input.alertThreshold);
+  if (joining && input.addBudgetToPool && key.budget > 0) {
+    const before = { budget: joining.budget, threshold: joining.alertThreshold };
+    joining.budget = r6(joining.budget + key.budget);
+    recordPool(
+      joining,
+      before,
+      `「${key.name}」加入，并入它原有的预算 ${key.budget} ${accountOf(key).currency}`,
+    );
+  }
   if (input.enabled !== undefined) key.enabled = input.enabled;
   recordBudget(key, old, input.budgetNote);
   audit('update_key', key.name);
@@ -1046,6 +1313,7 @@ route('PATCH', '/admin/keys/:id', ({ params, body }) => {
 });
 route('DELETE', '/admin/keys/:id', ({ params }) => {
   const key = getKey(params[0]!);
+  setKeyPool(key, null, 'Key 已删除');
   state.keys = state.keys.filter((k) => k !== key);
   audit('delete_key', key.name);
   return { ok: true };
@@ -1093,6 +1361,7 @@ route('PATCH', '/admin/users/:id', ({ params, body }) => {
 route('DELETE', '/admin/users/:id', ({ params }) => {
   const user = state.users.find((u) => u.id === params[0] && u.role === 'user');
   if (!user) throw new HttpError(404, '归属人不存在');
+  state.pools.filter((p) => p.ownerId === user.id).forEach((p) => deletePool(p, '归属人已删除'));
   state.keys.forEach((k) => k.ownerId === user.id && (k.ownerId = null));
   state.users = state.users.filter((u) => u !== user);
   audit('delete_owner', user.displayName);

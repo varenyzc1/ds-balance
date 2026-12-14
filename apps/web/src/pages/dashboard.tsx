@@ -1,6 +1,7 @@
 /** 用量信息: official balances, budgets and usage charts across all keys. */
 import { useEffect, useMemo, useState } from 'react';
 import { CreditCard, RefreshCw, ShieldCheck } from 'lucide-react';
+import { budgetUnits } from '@ds-balance/shared';
 import type { Account, Dashboard, SyncResult, UsageResponse } from '@ds-balance/shared';
 import { api, dateTime, money, number } from '../api';
 import { Empty, ErrorBox, Loading, useApp } from '../ui';
@@ -83,9 +84,11 @@ export function DashboardPage() {
     if (next.from !== range.from || next.to !== range.to) setRange(next);
   }, [firstUsageDate, range]);
   const scoped = selected ? keys.filter((k) => k.id === selected) : keys;
-  const budget = scoped.reduce((sum, k) => sum + k.budget, 0);
-  const remaining = scoped.reduce((sum, k) => sum + k.remaining, 0);
-  const pooled = combineForecasts(scoped, todayCn());
+  // A pool's budget counts once, however many of its keys are in view.
+  const units = budgetUnits(scoped);
+  const budget = units.reduce((sum, k) => sum + k.budget, 0);
+  const remaining = units.reduce((sum, k) => sum + k.remaining, 0);
+  const pooled = combineForecasts(units, todayCn());
   const officialAccounts = (data?.accounts ?? []).filter((a) => a.currency === activeCurrency);
   const sumOf = (pick: (a: Account) => number | null) =>
     officialAccounts.reduce((sum, a) => sum + (pick(a) ?? 0), 0);
@@ -328,14 +331,22 @@ export function DashboardPage() {
                 <div className="panel-heading">
                   <h2>Key 预算概览</h2>
                   <span className="muted small">
-                    {activeCurrency} · {scoped.length} 个
+                    {activeCurrency} · {units.length} 项
                   </span>
                 </div>
-                {scoped.length ? (
-                  scoped.map((k) => (
-                    <div className="key-overview" key={k.id}>
+                {units.length ? (
+                  units.map((k) => (
+                    <div className="key-overview" key={k.pool?.id ?? k.id}>
                       <div className="row-between">
-                        <strong>{k.name}</strong>
+                        <strong>
+                          {k.pool ? (
+                            <>
+                              额度池「{k.pool.name}」<small>{k.ownerName}</small>
+                            </>
+                          ) : (
+                            k.name
+                          )}
+                        </strong>
                         <span>
                           {k.budget > 0 ? (
                             <>
@@ -350,7 +361,7 @@ export function DashboardPage() {
                       </div>
                       <Progress used={k.used} budget={k.budget} />
                       <div className="row-between muted small">
-                        <span>{k.maskedKey}</span>
+                        <span>{k.pool ? `${k.pool.keyCount} 个 Key 共用` : k.maskedKey}</span>
                         <span>
                           {k.budget > 0
                             ? `已用 ${money(k.used, k.currency)} / ${money(k.budget, k.currency)}`
@@ -358,6 +369,14 @@ export function DashboardPage() {
                         </span>
                       </div>
                       <ForecastLine forecast={k.forecast} currency={k.currency} />
+                      {k.pool && (
+                        <div className="muted small pool-members">
+                          {scoped
+                            .filter((m) => m.pool?.id === k.pool!.id)
+                            .map((m) => `${m.name} 已用 ${money(m.keyUsed, m.currency)}`)
+                            .join(' · ')}
+                        </div>
+                      )}
                       <div className="muted small">
                         最近同步：{k.lastSyncAt ? dateTime(k.lastSyncAt) : '未同步'}
                         {!k.lastSyncAt && '，余额与消费待官方同步确认'}

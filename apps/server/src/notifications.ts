@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { db, getSetting, setSetting } from './db.js';
 import { decrypt, encrypt, AppError, amount, money } from './security.js';
-import { keyRows, dateInZone, addDays } from './queries.js';
+import { keyRows, dateInZone, addDays, limitOf, poolRows } from './queries.js';
+import type { KeyRow } from './db.js';
 import type { NotificationSettings, SyncErrorKind } from '@ds-balance/shared';
 import {
   buildCard,
@@ -527,8 +528,8 @@ export async function checkUsageAnomalies(today = dateInZone()): Promise<void> {
               value: baseline > 0 ? `${(todayCost / baseline).toFixed(1)} 倍` : '—',
             },
             {
-              label: '剩余额度',
-              value: remainingText(amount(key.budget - key.used), amount(key.budget), key.currency),
+              label: key.pool_id ? `额度池「${key.pool_name}」剩余` : '剩余额度',
+              value: remainingText(amount(limitOf(key).remaining), amount(limitOf(key).budget), key.currency),
             },
           ],
         })),
@@ -543,54 +544,103 @@ export async function checkUsageAnomalies(today = dateInZone()): Promise<void> {
   }
 }
 let checkingAlerts = false;
+const alertDue = (lastAlertAt: string | null) =>
+  !lastAlertAt || Date.now() - Date.parse(lastAlertAt) > 24 * 3600000;
+/**
+ * Low-balance alerts to the admin group: monitored keys with their own budget, and pools (one entry
+ * each, whatever the number of keys) that have a monitored, synced key.
+ */
 export async function checkBalanceAlerts(): Promise<void> {
   if (checkingAlerts || !storedNotifications().enabled) return;
   checkingAlerts = true;
   try {
-    const candidates = keyRows().filter(
-      (k) =>
-        k.enabled &&
-        k.last_sync_at &&
-        k.budget - k.used <= k.alert_threshold &&
-        (!k.last_alert_at || Date.now() - Date.parse(k.last_alert_at) > 24 * 3600000),
-    );
+    const rows = keyRows();
+    type Candidate = {
+      kind: 'key' | 'pool';
+      id: string;
+      title: string;
+      subtitle: string;
+      currency: string;
+      budget: number;
+      used: number;
+      threshold: number;
+    };
+    const candidates: Candidate[] = [
+      ...rows
+        .filter(
+          (k) =>
+            !k.pool_id &&
+            k.enabled &&
+            k.last_sync_at &&
+            k.budget - k.used <= k.alert_threshold &&
+            alertDue(k.last_alert_at),
+        )
+        .map((k): Candidate => ({
+          kind: 'key',
+          id: k.id,
+          title: k.name,
+          subtitle: `${k.owner_name || '未分配'} · ${k.masked_key}`,
+          currency: k.currency,
+          budget: k.budget,
+          used: k.used,
+          threshold: k.alert_threshold,
+        })),
+      ...poolRows()
+        .map((pool) => ({ pool, members: rows.filter((k) => k.pool_id === pool.id) }))
+        .filter(
+          ({ pool, members }) =>
+            members.some((k) => k.enabled && k.last_sync_at) &&
+            pool.budget - pool.used <= pool.alert_threshold &&
+            alertDue(pool.last_alert_at),
+        )
+        .map(({ pool, members }): Candidate => ({
+          kind: 'pool',
+          id: pool.id,
+          title: `额度池「${pool.name}」`,
+          subtitle: `${pool.owner_name} · ${members.length} 个 Key：${members.map((k) => k.name).join('、')}`,
+          currency: pool.currency,
+          budget: pool.budget,
+          used: pool.used,
+          threshold: pool.alert_threshold,
+        })),
+    ];
     const link = pageUrl('admin');
     for (let start = 0; start < candidates.length; start += 20) {
       const batch = candidates.slice(start, start + 20);
+      const pools = batch.filter((c) => c.kind === 'pool').length;
       await sendNotification('balance', {
-        title: `⚠️ 余额预警 · ${batch.length} 个 Key 低于预警线`,
+        title: `⚠️ 余额预警 · ${batch.length} ${pools ? '项额度' : '个 Key'}低于预警线`,
         template: 'red',
-        intro: '以下 Key 的剩余预算已低于预警线，请及时调整预算或提醒使用人。',
-        items: batch.map((k) => ({
-          title: k.name,
-          subtitle: `${k.owner_name || '未分配'} · ${k.masked_key}`,
+        intro: '以下 Key 或额度池的剩余预算已低于预警线，请及时调整预算或提醒使用人。',
+        items: batch.map((c) => ({
+          title: c.title,
+          subtitle: c.subtitle,
           fields: [
             {
               label: '剩余额度',
               value: remainingText(
-                amount(k.budget - k.used),
-                amount(k.budget),
-                k.currency,
-                amount(k.alert_threshold),
+                amount(c.budget - c.used),
+                amount(c.budget),
+                c.currency,
+                amount(c.threshold),
               ),
             },
-            { label: '预警线', value: cardMoney(amount(k.alert_threshold), k.currency) },
+            { label: '预警线', value: cardMoney(amount(c.threshold), c.currency) },
             {
               label: '已用 / 预算',
-              value: `${cardMoney(amount(k.used), k.currency)} / ${cardMoney(amount(k.budget), k.currency)}`,
+              value: `${cardMoney(amount(c.used), c.currency)} / ${cardMoney(amount(c.budget), c.currency)}`,
             },
-            { label: '预算使用', value: usageBar(k.used, k.budget) },
+            { label: '预算使用', value: usageBar(c.used, c.budget) },
           ],
         })),
-        notes: ['同一 Key 24 小时内最多提醒一次；调整预算或预警线后会重新计算。'],
+        notes: ['同一 Key 或额度池 24 小时内最多提醒一次；调整预算或预警线后会重新计算。'],
         ...(link ? { link: { text: '查看 Key 与预算', url: link } } : {}),
       });
-      for (const key of batch)
-        db.prepare('UPDATE api_keys SET last_alert_at=?,last_alert_remaining=? WHERE id=?').run(
-          new Date().toISOString(),
-          key.budget - key.used,
-          key.id,
-        );
+      const at = new Date().toISOString();
+      for (const c of batch)
+        db.prepare(
+          `UPDATE ${c.kind === 'pool' ? 'quota_pools' : 'api_keys'} SET last_alert_at=?,last_alert_remaining=? WHERE id=?`,
+        ).run(at, c.budget - c.used, c.id);
     }
   } finally {
     checkingAlerts = false;
@@ -599,40 +649,44 @@ export async function checkBalanceAlerts(): Promise<void> {
 const REPORT_ITEMS = 30;
 export async function sendDailyReport(): Promise<void> {
   const date = addDays(dateInZone(), -1);
-  const rows = db
-    .prepare(
-      `SELECT k.name,k.masked_key,k.budget,a.currency,a.tracking_from,a.sync_status,k.last_sync_at,u.display_name owner,
-        COALESCE(d.cost,0) cost,COALESCE(d.requests,0) requests,
-        COALESCE((SELECT SUM(cost) FROM usage_daily x WHERE x.key_id=k.id),0) used
-      FROM api_keys k JOIN accounts a ON a.id=k.account_id LEFT JOIN users u ON u.id=k.owner_id
-      LEFT JOIN usage_daily d ON d.key_id=k.id AND d.date=? ORDER BY a.currency,d.cost DESC`,
-    )
-    .all(date) as {
-    name: string;
-    masked_key: string;
-    budget: number;
-    used: number;
-    owner: string | null;
-    currency: string;
-    cost: number;
-    requests: number;
-    tracking_from: string;
-    sync_status: string;
-    last_sync_at: string | null;
-  }[];
+  const day = new Map(
+    (
+      db.prepare('SELECT key_id,cost,requests FROM usage_daily WHERE date=?').all(date) as {
+        key_id: string;
+        cost: number;
+        requests: number;
+      }[]
+    ).map((row) => [row.key_id, row]),
+  );
+  const syncStatus = new Map(
+    (db.prepare('SELECT id,sync_status FROM accounts').all() as { id: string; sync_status: string }[]).map(
+      (a) => [a.id, a.sync_status],
+    ),
+  );
+  const rows = keyRows()
+    .map((key) => ({ key, cost: day.get(key.id)?.cost ?? 0, requests: day.get(key.id)?.requests ?? 0 }))
+    .sort((a, b) => a.key.currency.localeCompare(b.key.currency) || b.cost - a.cost);
   const dayEnd = Date.parse(`${addDays(date, 1)}T00:00:00+08:00`);
-  const isPending = (row: (typeof rows)[number]) =>
-    row.tracking_from <= date &&
-    (!row.last_sync_at || Date.parse(row.last_sync_at) < dayEnd || row.sync_status !== 'ok');
+  const isPending = ({ key }: { key: KeyRow }) =>
+    key.tracking_from <= date &&
+    (!key.last_sync_at || Date.parse(key.last_sync_at) < dayEnd || syncStatus.get(key.account_id) !== 'ok');
   const pending = rows.filter(isPending);
   const totals = new Map<string, number>();
-  rows.forEach((row) => totals.set(row.currency, (totals.get(row.currency) || 0) + row.cost));
+  rows.forEach((row) => totals.set(row.key.currency, (totals.get(row.key.currency) || 0) + row.cost));
   const accounts = db.prepare("SELECT COUNT(*) as count FROM accounts WHERE sync_status='error'").get() as {
     count: number;
   };
   // Keys with activity first; idle keys are only counted to keep the card short.
   const active = rows.filter((row) => row.cost > 0 || row.requests > 0);
   const idle = rows.length - active.length;
+  // A pool is one entry: its active keys' spending added up against the pool's budget.
+  type Entry = { rows: typeof active; key: KeyRow };
+  const entries: Entry[] = [];
+  for (const row of active) {
+    const shared = row.key.pool_id && entries.find((e) => e.key.pool_id === row.key.pool_id);
+    if (shared) shared.rows.push(row);
+    else entries.push({ rows: [row], key: row.key });
+  }
   const link = pageUrl('admin');
   await sendNotification('daily', {
     title: `📊 DeepSeek 消耗日报 · ${date}`,
@@ -647,26 +701,44 @@ export async function sendDailyReport(): Promise<void> {
       { label: '请求次数', value: `**${count(rows.reduce((n, r) => n + r.requests, 0))}**` },
       { label: '活跃 Key', value: `**${active.length}** / ${rows.length}` },
     ],
-    items: active.slice(0, REPORT_ITEMS).map((row) => ({
-      title: row.name,
-      subtitle: `${row.owner || '未分配'} · ${row.masked_key}`,
-      fields: [
-        {
-          label: '昨日消费',
-          value: `**${cardMoney(amount(row.cost), row.currency)}**${isPending(row) ? ` ${color('待更新', 'grey')}` : ''}`,
-        },
-        { label: '请求次数', value: count(row.requests) },
-        {
-          label: '剩余额度',
-          value: remainingText(amount(row.budget - row.used), amount(row.budget), row.currency),
-        },
-        { label: '预算使用', value: usageBar(row.used, row.budget) },
-      ],
-    })),
+    items: entries.slice(0, REPORT_ITEMS).map(({ rows: own, key }) => {
+      const limit = limitOf(key);
+      const currency = key.currency;
+      const cost = own.reduce((n, r) => n + r.cost, 0);
+      const late = own.some(isPending);
+      return {
+        title: key.pool_id ? `额度池「${key.pool_name}」` : key.name,
+        subtitle: key.pool_id
+          ? `${key.owner_name || '未分配'} · ${key.pool_keys} 个 Key`
+          : `${key.owner_name || '未分配'} · ${key.masked_key}`,
+        fields: [
+          {
+            label: '昨日消费',
+            value: `**${cardMoney(amount(cost), currency)}**${late ? ` ${color('待更新', 'grey')}` : ''}`,
+          },
+          { label: '请求次数', value: count(own.reduce((n, r) => n + r.requests, 0)) },
+          {
+            label: '剩余额度',
+            value: remainingText(amount(limit.remaining), amount(limit.budget), currency),
+          },
+          { label: '预算使用', value: usageBar(limit.used, limit.budget) },
+          ...(key.pool_id
+            ? [
+                {
+                  label: '各 Key 昨日消费',
+                  value: own
+                    .map((r) => `${cardMd(r.key.name)} ${cardMoney(amount(r.cost), currency)}`)
+                    .join('；'),
+                },
+              ]
+            : []),
+        ],
+      };
+    }),
     notes: [
       '统计口径：北京时间昨日，按官方同步数据。',
-      ...(active.length > REPORT_ITEMS
-        ? [`另有 ${active.length - REPORT_ITEMS} 个有消费的 Key 未展开，请在管理端查看。`]
+      ...(entries.length > REPORT_ITEMS
+        ? [`另有 ${entries.length - REPORT_ITEMS} 项有消费的 Key 或额度池未展开，请在管理端查看。`]
         : []),
       ...(idle ? [`${idle} 个 Key 昨日无调用。`] : []),
       ...(!rows.length ? ['尚无已登记的 API Key。'] : []),

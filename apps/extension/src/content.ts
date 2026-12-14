@@ -717,7 +717,11 @@ function keyRow(key: ApiKey): HTMLElement {
       { className: 'key-main' },
       h('strong', {}, key.name),
       key.name !== key.officialKeyName ? h('small', {}, `官方：${key.officialKeyName}`) : null,
-      h('small', {}, `${key.ownerName ?? '未指定归属人'}${key.enabled ? '' : ' · 未监控'}`),
+      h(
+        'small',
+        {},
+        `${key.ownerName ?? '未指定归属人'}${key.pool ? ` · 共享「${key.pool.name}」` : ''}${key.enabled ? '' : ' · 未监控'}`,
+      ),
     ),
     h(
       'div',
@@ -870,20 +874,54 @@ function openEditor(
     key?.ownerId ?? '',
     '归属人',
   );
+  // The key's own budget: while it is in a pool it rests, and is sent back unchanged.
   const budget = h('input', {
     type: 'number',
     min: '0',
     step: '0.01',
     required: true,
-    value: String(key?.budget ?? 0),
+    value: String(key?.ownBudget ?? key?.budget ?? 0),
   });
   const threshold = h('input', {
     type: 'number',
     min: '0',
     step: '0.01',
     required: true,
-    value: String(key?.alertThreshold ?? 10),
+    value: String(key?.ownAlertThreshold ?? key?.alertThreshold ?? 10),
   });
+  const ownLimits = h(
+    'div',
+    { className: 'grid' },
+    field(`预算（${currency}）`, stepper(budget, 10)),
+    field('低余额阈值', stepper(threshold, 1)),
+  );
+  // 额度来源: the key's own budget, or a pool of its owner in its currency.
+  const poolSlot = h('div', {});
+  let pool: Dropdown | null = null;
+  const buildPool = (initial: string) => {
+    const choices = (context.pools ?? []).filter((p) => p.ownerId === owner.value && p.currency === currency);
+    pool = dropdown(
+      [
+        { value: '', label: '独立预算' },
+        ...choices.map((p) => ({ value: p.id, label: `使用额度池「${p.name}」` })),
+      ],
+      initial,
+      '额度来源',
+    );
+    pool.el.addEventListener('change', syncMode);
+    poolSlot.replaceChildren(
+      field(
+        '额度来源',
+        pool.el,
+        owner.value
+          ? choices.length
+            ? '额度池里的 Key 共用池的预算和阈值；自己的预算暂不生效，切回独立预算后恢复'
+            : '这个归属人还没有额度池，可在管理端「归属人」页新建'
+          : '先选择归属人：额度池属于归属人',
+      ),
+    );
+    syncMode();
+  };
   const enabled = h('input', { type: 'checkbox', checked: key ? key.enabled : true });
   const fullKey = h('input', {
     type: 'password',
@@ -894,6 +932,28 @@ function openEditor(
         : `粘贴完整的 sk-…（应与 ${key?.maskedKey ?? official?.maskedKey ?? '官方掩码'} 一致）`,
   });
   const note = h('input', { maxLength: 200, placeholder: '例如：12 月追加 50 元' });
+  const noteField = field('调整说明', note, '选填，预算或阈值变化时记入调整记录');
+  // Moving into another pool: the key's whole spending joins it; its own budget can come along.
+  const merge = h('input', { type: 'checkbox', checked: true });
+  const mergeField = h(
+    'label',
+    { className: 'check' },
+    merge,
+    h(
+      'span',
+      {},
+      `把本 Key 原有的预算 ${money(key?.ownBudget ?? 0, currency)} 并入池预算（不勾选则池预算不变，本 Key 已用 ${money(key?.keyUsed ?? 0, currency)} 会计入池已用）`,
+    ),
+  );
+  const joining = () => !!key && !!pool?.value && pool.value !== key.pool?.id && (key.ownBudget ?? 0) > 0;
+  function syncMode() {
+    // style, not the hidden attribute: the dialog's own display rules would override that.
+    ownLimits.style.display = pool?.value ? 'none' : '';
+    noteField.style.display = pool?.value ? 'none' : '';
+    mergeField.style.display = joining() ? '' : 'none';
+  }
+  buildPool(key?.pool?.id ?? '');
+  owner.el.addEventListener('change', () => buildPool(''));
   const error = h('p', { className: 'bad-text', role: 'alert' });
   const save = h('button', { className: 'primary', type: 'submit' }, key ? '保存' : '登记');
   const close = () => dialogLayer.replaceChildren();
@@ -908,6 +968,8 @@ function openEditor(
         const body = {
           name: name.value.trim(),
           ownerId: owner.value || null,
+          poolId: pool?.value || null,
+          ...(joining() && merge.checked ? { addBudgetToPool: true } : {}),
           budget: Number(budget.value),
           alertThreshold: Number(threshold.value),
           enabled: enabled.checked,
@@ -915,7 +977,7 @@ function openEditor(
           ...(fullKey.value.trim()
             ? { apiKeyHash: keyFingerprint(fullKey.value), apiKeyMask: officialKeyMask(fullKey.value) }
             : {}),
-          ...(note.value.trim() ? { budgetNote: note.value.trim() } : {}),
+          ...(note.value.trim() && !pool?.value ? { budgetNote: note.value.trim() } : {}),
         };
         const newOfficial = officialName.value.trim();
         const renaming = renamable && newOfficial !== official!.name;
@@ -966,7 +1028,9 @@ function openEditor(
       ? h(
           'p',
           { className: 'muted' },
-          `${key.maskedKey} · 已用 ${money(key.used, currency)}${key.budget > 0 ? ` · 剩余 ${money(key.remaining, currency)}` : ''}`,
+          key.pool
+            ? `${key.maskedKey} · 本 Key 已用 ${money(key.keyUsed, currency)} · 额度池「${key.pool.name}」${key.budget > 0 ? `剩余 ${money(key.remaining, currency)}` : '未分配预算'}`
+            : `${key.maskedKey} · 已用 ${money(key.used, currency)}${key.budget > 0 ? ` · 剩余 ${money(key.remaining, currency)}` : ''}`,
         )
       : h('p', { className: 'muted' }, `将登记到官方账号「${a.name}」，同步后开始记账。`),
     renamable
@@ -974,12 +1038,8 @@ function openEditor(
       : null,
     field('显示名称（DS Balance）', name),
     field('归属人', owner.el, '新增归属人请到管理端「归属人」页面'),
-    h(
-      'div',
-      { className: 'grid' },
-      field(`预算（${currency}）`, stepper(budget, 10)),
-      field('低余额阈值', stepper(threshold, 1)),
-    ),
+    poolSlot,
+    ownLimits,
     field(
       '完整 API Key',
       fullKey,
@@ -987,7 +1047,8 @@ function openEditor(
         ? '已绑定：成员在用户端粘贴这个 Key 就能查用量'
         : '选填。绑定后成员可在用户端查询；只保存指纹',
     ),
-    field('调整说明', note, '选填，预算或阈值变化时记入调整记录'),
+    mergeField,
+    noteField,
     h('label', { className: 'check' }, enabled, h('span', {}, '启用监控与告警')),
     error,
     h(
@@ -1045,9 +1106,11 @@ function openEditor(
                   h(
                     'span',
                     {},
-                    c.oldBudget === null
-                      ? `登记 ${money(c.newBudget, currency)}`
-                      : `${money(c.oldBudget, currency)} → ${money(c.newBudget, currency)}`,
+                    c.membership
+                      ? `${c.membership.action === 'join' ? '加入' : '移出'}额度池「${c.membership.poolName}」`
+                      : c.oldBudget === null
+                        ? `登记 ${money(c.newBudget, currency)}`
+                        : `${money(c.oldBudget, currency)} → ${money(c.newBudget, currency)}`,
                     c.note ? `（${c.note}）` : '',
                   ),
                   h('small', {}, `${c.actor} · ${dateTime(c.createdAt)}`),
@@ -1253,7 +1316,7 @@ const INLINE_BADGE = 'all: initial; display: inline-block; margin-left: 10px; ve
 const BLOCK_BADGE = 'all: initial; display: block; margin-top: 6px; max-width: 100%;';
 function badgeSignature(key: ApiKey | undefined, name: string): string {
   return key
-    ? `${key.id}:${key.name}:${key.budget}:${key.remaining}:${key.ownerId}:${key.forecast?.daysLeft}`
+    ? `${key.id}:${key.name}:${key.budget}:${key.remaining}:${key.ownerId}:${key.pool?.id}:${key.forecast?.daysLeft}`
     : `new:${name}`;
 }
 /** The budget figure for one key; in the table column also who it belongs to. */
@@ -1279,7 +1342,7 @@ function badge(
     {
       className: `badge ${!key ? 'new' : low ? 'low' : key.budget > 0 ? 'ok' : 'none'}`,
       title: key
-        ? `DS Balance：${key.name} · ${key.ownerName ?? '未指定归属人'}${key.budget > 0 ? ` · 预算 ${money(key.budget, key.currency)}` : ''}（点击管理）`
+        ? `DS Balance：${key.name} · ${key.ownerName ?? '未指定归属人'}${key.pool ? ` · 共享额度池「${key.pool.name}」（${key.pool.keyCount} 个 Key）` : ''}${key.budget > 0 ? ` · 预算 ${money(key.budget, key.currency)}` : ''}（点击管理）`
         : 'DS Balance 还没有登记这个 Key，点击登记',
       onClick: (event: Event) => {
         event.preventDefault();
@@ -1336,6 +1399,7 @@ function badge(
         [
           key.name !== key.officialKeyName ? key.name : '',
           key.ownerName ?? '未指定归属人',
+          key.pool ? `共享「${key.pool.name}」` : '',
           forecastLabel(key),
         ]
           .filter(Boolean)

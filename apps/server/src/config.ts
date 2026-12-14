@@ -41,6 +41,8 @@ export const config = {
   secureCookie: process.env.COOKIE_SECURE === 'true',
   publicOrigin: process.env.PUBLIC_ORIGIN || '',
   trustProxy: parseTrustProxy(process.env.TRUST_PROXY),
+  /** Requests per minute and client IP on /api (login attempts have their own, stricter limit). */
+  apiRateLimit: Math.max(60, Number(process.env.API_RATE_LIMIT) || 300),
   demo: process.env.DEMO_MODE === 'true',
   webDist: path.join(rootDir, 'apps/web/dist'),
   portalDist: path.join(rootDir, 'apps/web/dist-portal'),

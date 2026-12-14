@@ -15,7 +15,16 @@ import {
 import { isSyncing, syncAccount } from './sync.js';
 import type { PortalKey, PortalLookupResponse, SyncResult } from '@ds-balance/shared';
 import { config } from './config.js';
-import { addDays, dateInZone, forecasts, keyRowsByHash, usageForKeys, validDate } from './queries.js';
+import {
+  addDays,
+  dateInZone,
+  forecasts,
+  keyRowsByHash,
+  limitOf,
+  poolRef,
+  usageForKeys,
+  validDate,
+} from './queries.js';
 import { AppError, amount, fingerprint } from './security.js';
 const date = z.string().refine(validDate, '日期无效');
 const keyHash = z.string().regex(/^[0-9a-f]{64}$/, 'Key 指纹格式不正确');
@@ -35,13 +44,16 @@ const lookupInput = z
   .refine((v) => (v.keyHashes ?? v.apiKeys ?? []).length > 0, '请至少填写一个 API Key');
 const OFFICIAL_MASK = /^.{6}\*{4}.{4}$/;
 function portalKey(row: KeyRow, forecast: PortalKey['forecast']): PortalKey {
+  const limit = limitOf(row);
   return {
     id: row.id,
     name: row.name,
     maskedKey: row.masked_key,
-    budget: amount(row.budget),
-    used: amount(row.used),
-    remaining: amount(row.budget - row.used),
+    budget: amount(limit.budget),
+    used: amount(limit.used),
+    remaining: amount(limit.remaining),
+    keyUsed: amount(row.used),
+    pool: poolRef(row),
     currency: row.currency,
     trackingFrom: row.tracking_from,
     lastSyncAt: row.last_sync_at,

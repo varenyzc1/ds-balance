@@ -1,4 +1,4 @@
-import { db, type AccountRow, type KeyRow } from './db.js';
+import { db, type AccountRow, type KeyRow, type PoolRow } from './db.js';
 import { amount, AppError } from './security.js';
 import type {
   Account,
@@ -9,6 +9,8 @@ import type {
   UsagePoint,
   KeyUsageSummary,
   ModelUsageSummary,
+  PoolRef,
+  QuotaPool,
 } from '@ds-balance/shared';
 export function dateInZone(value = new Date(), timezone = 'Asia/Shanghai'): string {
   const parts = new Intl.DateTimeFormat('en-CA', {
@@ -55,45 +57,110 @@ export function publicAccount(row: AccountRow): Account {
   };
 }
 export const keySelect = `SELECT k.*, a.name as account_name, a.currency, a.tracking_from, u.display_name as owner_name,
- COALESCE((SELECT SUM(cost) FROM usage_daily d WHERE d.key_id=k.id),0) as used
- FROM api_keys k JOIN accounts a ON a.id=k.account_id LEFT JOIN users u ON u.id=k.owner_id`;
+ COALESCE((SELECT SUM(cost) FROM usage_daily d WHERE d.key_id=k.id),0) as used,
+ p.name as pool_name, p.budget as pool_budget, p.alert_threshold as pool_threshold,
+ CASE WHEN p.id IS NULL THEN NULL ELSE COALESCE((SELECT SUM(d.cost) FROM usage_daily d JOIN api_keys m ON m.id=d.key_id WHERE m.pool_id=p.id),0) END as pool_used,
+ CASE WHEN p.id IS NULL THEN NULL ELSE (SELECT COUNT(*) FROM api_keys m WHERE m.pool_id=p.id) END as pool_keys
+ FROM api_keys k JOIN accounts a ON a.id=k.account_id LEFT JOIN users u ON u.id=k.owner_id
+ LEFT JOIN quota_pools p ON p.id=k.pool_id`;
+/** The budget a key spends against: its pool's (shared with the pool's other keys) or its own. */
+export function limitOf(row: KeyRow): { budget: number; used: number; threshold: number; remaining: number } {
+  const pooled = row.pool_id !== null && row.pool_budget !== null;
+  const budget = pooled ? row.pool_budget! : row.budget;
+  const used = pooled ? (row.pool_used ?? 0) : row.used;
+  return {
+    budget,
+    used,
+    threshold: pooled ? row.pool_threshold! : row.alert_threshold,
+    remaining: budget - used,
+  };
+}
 /** Complete days (ending yesterday) that the spending pace is averaged over. */
 export const FORECAST_DAYS = 7;
 /**
- * Spending pace and run-out date per budgeted key, from the last FORECAST_DAYS complete days that lie
- * inside the key's accounting period. Today's partial spending is already in `used` but not in the pace.
+ * Average daily spending per key over the last FORECAST_DAYS complete days that lie inside the key's
+ * accounting period, and how many days that is.
+ */
+function paces(keyIds: string[], today: string): Map<string, { average: number; days: number }> {
+  const result = new Map<string, { average: number; days: number }>();
+  if (!keyIds.length) return result;
+  const yesterday = addDays(today, -1);
+  const windowStart = addDays(today, -FORECAST_DAYS);
+  const rows = db
+    .prepare(
+      `SELECT k.id, a.tracking_from, COALESCE((SELECT SUM(cost) FROM usage_daily d WHERE d.key_id=k.id AND d.date>=? AND d.date<=?),0) AS cost
+       FROM api_keys k JOIN accounts a ON a.id=k.account_id WHERE k.id IN (${keyIds.map(() => '?').join(',')})`,
+    )
+    .all(windowStart, yesterday, ...keyIds) as { id: string; tracking_from: string; cost: number }[];
+  for (const row of rows) {
+    const start = row.tracking_from > windowStart ? row.tracking_from : windowStart;
+    const days =
+      start > yesterday ? 0 : Math.round((Date.parse(yesterday) - Date.parse(start)) / 86400000) + 1;
+    result.set(row.id, { average: days ? row.cost / days : 0, days });
+  }
+  return result;
+}
+function forecastOf(remaining: number, average: number, days: number, today: string): KeyForecast {
+  const daysLeft = remaining <= 0 ? 0 : average > 0 ? Math.floor(remaining / average) : null;
+  return {
+    dailyAverage: amount(Math.round(average)),
+    days,
+    daysLeft,
+    exhaustDate: daysLeft ? addDays(today, daysLeft) : null,
+  };
+}
+/** Spending pace and run-out date of each pool: its keys' paces added up against the pool's budget. */
+export function poolForecasts(
+  pools: { id: string; budget: number; used: number }[],
+  today = dateInZone(),
+): Map<string, KeyForecast | null> {
+  const result = new Map<string, KeyForecast | null>();
+  if (!pools.length) return result;
+  const members = db
+    .prepare(`SELECT id, pool_id FROM api_keys WHERE pool_id IN (${pools.map(() => '?').join(',')})`)
+    .all(...pools.map((p) => p.id)) as { id: string; pool_id: string }[];
+  const pace = paces(
+    members.map((m) => m.id),
+    today,
+  );
+  for (const pool of pools) {
+    if (pool.budget <= 0) {
+      result.set(pool.id, null);
+      continue;
+    }
+    const own = members.filter((m) => m.pool_id === pool.id).map((m) => pace.get(m.id));
+    const average = own.reduce((n, p) => n + (p?.average ?? 0), 0);
+    const days = Math.max(0, ...own.map((p) => p?.days ?? 0));
+    result.set(pool.id, forecastOf(pool.budget - pool.used, average, days, today));
+  }
+  return result;
+}
+/**
+ * Spending pace and run-out date per budgeted key; a key in a pool gets its pool's. Today's partial
+ * spending is already in `used` but not in the pace.
  */
 export function forecasts(rows: KeyRow[], today = dateInZone()): Map<string, KeyForecast | null> {
   const result = new Map<string, KeyForecast | null>();
   if (!rows.length) return result;
-  const yesterday = addDays(today, -1);
-  const windowStart = addDays(today, -FORECAST_DAYS);
-  const sums = new Map(
-    (
-      db
-        .prepare(
-          `SELECT key_id, SUM(cost) AS cost FROM usage_daily WHERE date>=? AND date<=? AND key_id IN (${rows.map(() => '?').join(',')}) GROUP BY key_id`,
-        )
-        .all(windowStart, yesterday, ...rows.map((row) => row.id)) as { key_id: string; cost: number }[]
-    ).map((row) => [row.key_id, row.cost]),
+  const pooled = new Map<string, { id: string; budget: number; used: number }>();
+  for (const row of rows)
+    if (row.pool_id && row.pool_budget !== null)
+      pooled.set(row.pool_id, { id: row.pool_id, budget: row.pool_budget, used: row.pool_used ?? 0 });
+  const byPool = poolForecasts([...pooled.values()], today);
+  const own = paces(
+    rows.filter((row) => !pooled.has(row.pool_id ?? '')).map((row) => row.id),
+    today,
   );
   for (const row of rows) {
-    if (row.budget <= 0) {
-      result.set(row.id, null);
+    if (row.pool_id && pooled.has(row.pool_id)) {
+      result.set(row.id, byPool.get(row.pool_id) ?? null);
       continue;
     }
-    const start = row.tracking_from > windowStart ? row.tracking_from : windowStart;
-    const days =
-      start > yesterday ? 0 : Math.round((Date.parse(yesterday) - Date.parse(start)) / 86400000) + 1;
-    const average = days ? (sums.get(row.id) ?? 0) / days : 0;
-    const remaining = row.budget - row.used;
-    const daysLeft = remaining <= 0 ? 0 : average > 0 ? Math.floor(remaining / average) : null;
-    result.set(row.id, {
-      dailyAverage: amount(Math.round(average)),
-      days,
-      daysLeft,
-      exhaustDate: daysLeft ? addDays(today, daysLeft) : null,
-    });
+    const pace = own.get(row.id);
+    result.set(
+      row.id,
+      row.budget <= 0 ? null : forecastOf(row.budget - row.used, pace?.average ?? 0, pace?.days ?? 0, today),
+    );
   }
   return result;
 }
@@ -102,7 +169,13 @@ export function publicKeys(rows: KeyRow[]): ApiKey[] {
   const paces = forecasts(rows);
   return rows.map((row) => publicKey(row, paces.get(row.id) ?? null));
 }
+export function poolRef(row: KeyRow): PoolRef | null {
+  return row.pool_id && row.pool_name !== null
+    ? { id: row.pool_id, name: row.pool_name, keyCount: row.pool_keys ?? 1 }
+    : null;
+}
 export function publicKey(row: KeyRow, forecast: KeyForecast | null): ApiKey {
+  const limit = limitOf(row);
   return {
     id: row.id,
     accountId: row.account_id,
@@ -112,17 +185,65 @@ export function publicKey(row: KeyRow, forecast: KeyForecast | null): ApiKey {
     maskedKey: row.masked_key,
     ownerId: row.owner_id,
     ownerName: row.owner_name,
-    budget: amount(row.budget),
-    used: amount(row.used),
-    remaining: amount(row.budget - row.used),
+    budget: amount(limit.budget),
+    used: amount(limit.used),
+    remaining: amount(limit.remaining),
     currency: row.currency,
     enabled: !!row.enabled,
-    alertThreshold: amount(row.alert_threshold),
+    alertThreshold: amount(limit.threshold),
+    ownBudget: amount(row.budget),
+    ownAlertThreshold: amount(row.alert_threshold),
+    keyUsed: amount(row.used),
+    pool: poolRef(row),
     lastSyncAt: row.last_sync_at,
     createdAt: row.created_at,
     portalStatus: row.key_hash ? 'linked' : OFFICIAL_MASK.test(row.masked_key) ? 'auto' : 'manual',
     forecast,
   };
+}
+export const poolSelect = `SELECT p.*, u.display_name AS owner_name,
+ COALESCE((SELECT SUM(d.cost) FROM usage_daily d JOIN api_keys m ON m.id=d.key_id WHERE m.pool_id=p.id),0) AS used
+ FROM quota_pools p JOIN users u ON u.id=p.owner_id`;
+export function poolRows(): PoolRow[] {
+  return db.prepare(poolSelect + ' ORDER BY p.created_at').all() as unknown as PoolRow[];
+}
+export function getPool(id: string): PoolRow {
+  const pool = db.prepare(poolSelect + ' WHERE p.id=?').get(id) as unknown as PoolRow | undefined;
+  if (!pool) throw new AppError(404, '额度池不存在');
+  return pool;
+}
+export function publicPools(rows: PoolRow[]): QuotaPool[] {
+  const paces = poolForecasts(rows);
+  const members = rows.length
+    ? (db
+        .prepare(
+          `SELECT k.id,k.name,k.masked_key,k.pool_id,COALESCE((SELECT SUM(cost) FROM usage_daily d WHERE d.key_id=k.id),0) AS used
+           FROM api_keys k WHERE k.pool_id IN (${rows.map(() => '?').join(',')}) ORDER BY k.created_at`,
+        )
+        .all(...rows.map((p) => p.id)) as {
+        id: string;
+        name: string;
+        masked_key: string;
+        pool_id: string;
+        used: number;
+      }[])
+    : [];
+  return rows.map((row) => ({
+    id: row.id,
+    ownerId: row.owner_id,
+    ownerName: row.owner_name,
+    name: row.name,
+    currency: row.currency,
+    budget: amount(row.budget),
+    used: amount(row.used),
+    remaining: amount(row.budget - row.used),
+    alertThreshold: amount(row.alert_threshold),
+    keys: members
+      .filter((m) => m.pool_id === row.id)
+      .map((m) => ({ id: m.id, name: m.name, maskedKey: m.masked_key, used: amount(m.used) })),
+    forecast: paces.get(row.id) ?? null,
+    createdAt: row.created_at,
+  }));
 }
 /** Redacted form from the official key list (first 6 + last 4), which the portal can bind against. */
 export const OFFICIAL_MASK = /^.{6}\*{4}.{4}$/;

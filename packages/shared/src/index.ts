@@ -52,12 +52,22 @@ export interface ApiKey {
   maskedKey: string;
   ownerId: string | null;
   ownerName: string | null;
+  /**
+   * budget, used, remaining, alertThreshold and forecast are the limits the key spends against: its
+   * pool's when it is in one (shared with the pool's other keys), otherwise its own.
+   */
   budget: number;
   used: number;
   remaining: number;
   currency: string;
   enabled: boolean;
   alertThreshold: number;
+  /** The key's own budget settings, resting while it is in a pool; restored when it leaves. */
+  ownBudget: number;
+  ownAlertThreshold: number;
+  /** This key's own ledger spending (equals used when it is not in a pool). */
+  keyUsed: number;
+  pool: PoolRef | null;
   lastSyncAt: string | null;
   /**
    * User portal lookup: linked = full-key fingerprint stored; auto = bound on the holder's first lookup
@@ -68,7 +78,44 @@ export interface ApiKey {
   forecast: KeyForecast | null;
   createdAt: string;
 }
-/** One change of a key's budget or alert threshold; oldBudget is null for the key's registration. */
+/** The pool a key draws on. */
+export interface PoolRef {
+  id: string;
+  name: string;
+  /** Keys in the pool, this one included. */
+  keyCount: number;
+}
+/** 额度池: one budget that several keys of one owner, in one currency, spend together. */
+export interface QuotaPool {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  name: string;
+  currency: string;
+  budget: number;
+  /** Ledger spending of all keys in the pool. */
+  used: number;
+  remaining: number;
+  alertThreshold: number;
+  keys: { id: string; name: string; maskedKey: string; used: number }[];
+  /** null when the budget is 0. */
+  forecast: KeyForecast | null;
+  createdAt: string;
+}
+export interface PoolInput {
+  ownerId: string;
+  name: string;
+  currency: 'CNY' | 'USD';
+  budget: number;
+  alertThreshold: number;
+  /** The pool's keys: the owner's keys in this currency; a key in another pool moves here. */
+  keyIds: string[];
+  budgetNote?: string;
+}
+/**
+ * One change of a key's or pool's budget or alert threshold; oldBudget is null when the key or pool
+ * was created. A membership entry records a key joining or leaving a pool, with the pool's limits.
+ */
 export interface BudgetChange {
   id: string;
   actor: string;
@@ -78,6 +125,15 @@ export interface BudgetChange {
   newThreshold: number;
   note: string;
   createdAt: string;
+  membership?: { action: 'join' | 'leave'; poolName: string; keyName: string };
+}
+/**
+ * Budget figures counted once per budget: keys of one pool share theirs, so only the first key of each
+ * pool stands for it (sums over keys would otherwise count the pool once per key).
+ */
+export function budgetUnits<T extends { pool: { id: string } | null }>(keys: T[]): T[] {
+  const seen = new Set<string>();
+  return keys.filter((k) => !k.pool || (!seen.has(k.pool.id) && !!seen.add(k.pool.id)));
 }
 export interface UsagePoint {
   date: string;
@@ -168,6 +224,10 @@ export interface PortalKey {
   trackingFrom: string;
   lastSyncAt: string | null;
   forecast: KeyForecast | null;
+  /** This key's own ledger spending; budget, used and remaining are the pool's when pool is set. */
+  keyUsed: number;
+  /** The shared pool, without its other keys' names (holding one key does not show the others). */
+  pool: PoolRef | null;
 }
 /**
  * unverified: matched an imported key but DeepSeek could not be reached (or rate limited); retry later.
@@ -306,6 +366,10 @@ export interface KeyInput {
   officialKeyName: string;
   apiKey?: string;
   ownerId?: string | null;
+  /** Draw on this pool (same owner and currency) instead of the key's own budget; null leaves it. */
+  poolId?: string | null;
+  /** With a new poolId: add the key's own budget to the pool's, so their total stays the same. */
+  addBudgetToPool?: boolean;
   budget: number;
   alertThreshold?: number;
   enabled?: boolean;
@@ -384,6 +448,7 @@ export interface ExtensionContext {
   matchedBy: 'token' | 'keys' | 'manual' | 'only' | null;
   keys: ApiKey[];
   owners: { id: string; displayName: string }[];
+  pools: { id: string; name: string; ownerId: string; currency: string }[];
 }
 /** All-time usage of one account from the DS Balance ledger, for 「全部」 on the official usage page. */
 export interface ExtensionUsage {
@@ -421,6 +486,8 @@ export interface SyncResult {
  POST /admin/accounts/:id/sync -> SyncResult; POST /admin/sync -> SyncResult[]
  GET /admin/keys -> ApiKey[]; POST /admin/keys KeyInput -> ApiKey; PATCH /admin/keys/:id Partial<KeyInput> -> ApiKey; DELETE /admin/keys/:id -> {ok:true}
  GET /admin/keys/:id/budget-history -> BudgetChange[] (newest first)
+ GET /admin/pools -> QuotaPool[]; POST /admin/pools PoolInput -> QuotaPool; PATCH /admin/pools/:id Partial<PoolInput> -> QuotaPool
+ DELETE /admin/pools/:id -> {ok:true} (its keys go back to their own budgets); GET /admin/pools/:id/budget-history -> BudgetChange[]
  GET /admin/access-tokens -> AccessToken[]; POST /admin/access-tokens {name} -> AccessTokenCreated; DELETE /admin/access-tokens/:id
  Browser extension (Authorization: Bearer dsb_…, no cookie/CSRF; CORS for extension origins; only these routes):
  POST /admin/ext/context ExtensionContextInput -> ExtensionContext

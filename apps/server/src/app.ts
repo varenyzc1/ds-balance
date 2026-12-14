@@ -7,7 +7,17 @@ import { portalRouter } from './portal.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { db, audit, transaction, getSetting, setSetting, type UserRow, type AccountRow } from './db.js';
+import {
+  db,
+  audit,
+  transaction,
+  getSetting,
+  setSetting,
+  type UserRow,
+  type AccountRow,
+  type KeyRow,
+  type PoolRow,
+} from './db.js';
 import { config } from './config.js';
 import {
   AppError,
@@ -35,7 +45,10 @@ import {
 import {
   getAccount,
   getKey,
+  getPool,
   keyRows,
+  poolRows,
+  publicPools,
   publicAccount,
   publicKeys,
   OFFICIAL_MASK,
@@ -108,6 +121,8 @@ const keyInput = z.object({
   officialKeyName: z.string().trim().min(1).max(128),
   apiKey: apiKey.optional(),
   ownerId: z.string().nullable().optional(),
+  poolId: z.string().nullable().optional(),
+  addBudgetToPool: z.boolean().optional(),
   budget,
   alertThreshold: budget.optional(),
   enabled: z.boolean().optional(),
@@ -139,6 +154,35 @@ function boundKey(input: {
   const m = input.apiKeyMask;
   return { hash: input.apiKeyHash, masked: `${m.slice(0, 3)}••••••${m.slice(-4)}`, official: m };
 }
+/** A row of budget_changes or pool_budget_changes (the pool columns only in the latter). */
+interface ChangeRow {
+  id: string;
+  actor: string;
+  old_budget: number | null;
+  new_budget: number;
+  old_threshold: number | null;
+  new_threshold: number;
+  note: string;
+  created_at: string;
+  action?: 'budget' | 'join' | 'leave';
+  pool_name?: string;
+  key_name?: string | null;
+}
+function publicChange(row: ChangeRow): BudgetChange {
+  return {
+    id: row.id,
+    actor: row.actor,
+    oldBudget: row.old_budget === null ? null : amount(row.old_budget),
+    newBudget: amount(row.new_budget),
+    oldThreshold: row.old_threshold === null ? null : amount(row.old_threshold),
+    newThreshold: amount(row.new_threshold),
+    note: row.note,
+    createdAt: row.created_at,
+    ...(row.action === 'join' || row.action === 'leave'
+      ? { membership: { action: row.action, poolName: row.pool_name ?? '', keyName: row.key_name ?? '' } }
+      : {}),
+  };
+}
 /** Appends to a key's budget history when its budget or alert threshold changed (or it was created). */
 function recordBudgetChange(
   keyId: string,
@@ -159,6 +203,83 @@ function recordBudgetChange(
     note,
     new Date().toISOString(),
   );
+}
+const poolInput = z.object({
+  ownerId: z.string().min(1),
+  name: z.string().trim().min(1).max(80),
+  currency: z.enum(['CNY', 'USD']),
+  budget,
+  alertThreshold: budget,
+  keyIds: z.array(z.string().min(1).max(64)).max(500),
+  budgetNote: z.string().trim().max(200).optional(),
+});
+/** A key joining or leaving a pool, kept in the pool's history (and shown in the key's). */
+function recordMembership(
+  pool: { id: string; name: string; budget: number; alert_threshold: number },
+  action: 'join' | 'leave',
+  key: { id: string; name: string },
+  actor: string,
+  note = '',
+): void {
+  db.prepare('INSERT INTO pool_budget_changes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+    randomUUID(),
+    pool.id,
+    pool.name,
+    action,
+    key.id,
+    key.name,
+    actor,
+    pool.budget,
+    pool.budget,
+    pool.alert_threshold,
+    pool.alert_threshold,
+    note,
+    new Date().toISOString(),
+  );
+}
+/** Appends to a pool's history when its budget or alert threshold changed (or it was created). */
+function recordPoolBudget(
+  pool: { id: string; name: string },
+  actor: string,
+  before: { budget: number; threshold: number } | null,
+  after: { budget: number; threshold: number },
+  note = '',
+): void {
+  if (before && before.budget === after.budget && before.threshold === after.threshold) return;
+  db.prepare('INSERT INTO pool_budget_changes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)').run(
+    randomUUID(),
+    pool.id,
+    pool.name,
+    'budget',
+    null,
+    null,
+    actor,
+    before?.budget ?? null,
+    after.budget,
+    before?.threshold ?? null,
+    after.threshold,
+    note,
+    new Date().toISOString(),
+  );
+}
+/** Moves a key into a pool (or out of every pool with null), recording the leave and the join. */
+function setKeyPool(key: KeyRow, poolId: string | null, actor: string, note = ''): void {
+  if (key.pool_id === poolId) return;
+  if (key.pool_id) {
+    const old = db.prepare('SELECT * FROM quota_pools WHERE id=?').get(key.pool_id) as unknown as
+      PoolRow | undefined;
+    if (old) recordMembership(old, 'leave', key, actor, note);
+  }
+  db.prepare('UPDATE api_keys SET pool_id=? WHERE id=?').run(poolId, key.id);
+  if (poolId) recordMembership(getPool(poolId), 'join', key, actor, note);
+}
+/** Refuses a pool that the key cannot draw on: another owner's, or in another currency. */
+function verifyPool(poolId: string, ownerId: string | null, currency: string): void {
+  const pool = getPool(poolId);
+  if (pool.owner_id !== ownerId)
+    throw new AppError(400, `额度池「${pool.name}」属于${pool.owner_name}，Key 的归属人需相同`);
+  if (pool.currency !== currency)
+    throw new AppError(400, `额度池「${pool.name}」按 ${pool.currency} 记账，与这个 Key 的币种不同`);
 }
 function verifyOwner(id: string | null | undefined): void {
   if (id && !db.prepare('SELECT id FROM users WHERE id=?').get(id))
@@ -210,7 +331,7 @@ export function createApp() {
   api.use(
     rateLimit({
       windowMs: 60000,
-      limit: 300,
+      limit: config.apiRateLimit,
       standardHeaders: 'draft-8',
       legacyHeaders: false,
       message: { error: '请求过于频繁，请稍后重试' },
@@ -686,6 +807,7 @@ export function createApp() {
           display_name: string;
         }[]
       ).map((u) => ({ id: u.id, displayName: u.display_name })),
+      pools: poolRows().map((p) => ({ id: p.id, name: p.name, ownerId: p.owner_id, currency: p.currency })),
     };
     res.json(context);
   });
@@ -779,35 +901,119 @@ export function createApp() {
   });
   api.get('/admin/keys/:id/budget-history', (req, res) => {
     const key = getKey(req.params.id as string);
-    const rows = db
+    const own = db
       .prepare('SELECT * FROM budget_changes WHERE key_id=? ORDER BY created_at DESC LIMIT 200')
-      .all(key.id) as {
-      id: string;
-      actor: string;
-      old_budget: number | null;
-      new_budget: number;
-      old_threshold: number | null;
-      new_threshold: number;
-      note: string;
-      created_at: string;
-    }[];
-    const history: BudgetChange[] = rows.map((row) => ({
-      id: row.id,
-      actor: row.actor,
-      oldBudget: row.old_budget === null ? null : amount(row.old_budget),
-      newBudget: amount(row.new_budget),
-      oldThreshold: row.old_threshold === null ? null : amount(row.old_threshold),
-      newThreshold: amount(row.new_threshold),
-      note: row.note,
-      createdAt: row.created_at,
-    }));
-    res.json(history);
+      .all(key.id) as unknown as ChangeRow[];
+    const membership = db
+      .prepare(
+        "SELECT * FROM pool_budget_changes WHERE key_id=? AND action<>'budget' ORDER BY created_at DESC LIMIT 200",
+      )
+      .all(key.id) as unknown as ChangeRow[];
+    res.json(
+      [...own, ...membership]
+        .sort((a, b) => b.created_at.localeCompare(a.created_at))
+        .slice(0, 200)
+        .map(publicChange),
+    );
+  });
+  api.get('/admin/pools', (_req, res) => res.json(publicPools(poolRows())));
+  api.get('/admin/pools/:id/budget-history', (req, res) => {
+    const pool = getPool(req.params.id as string);
+    const rows = db
+      .prepare('SELECT * FROM pool_budget_changes WHERE pool_id=? ORDER BY created_at DESC LIMIT 200')
+      .all(pool.id) as unknown as ChangeRow[];
+    res.json(rows.map(publicChange));
+  });
+  /** Puts exactly these keys in the pool: they must be the owner's and in the pool's currency. */
+  function setPoolKeys(pool: PoolRow, keyIds: string[], actor: string): void {
+    const wanted = new Set(keyIds);
+    const rows = keyRows();
+    for (const id of wanted) {
+      const key = rows.find((k) => k.id === id);
+      if (!key) throw new AppError(400, '选择的 Key 不存在');
+      if (key.owner_id !== pool.owner_id)
+        throw new AppError(400, `「${key.name}」不属于${pool.owner_name}，不能放进这个额度池`);
+      if (key.currency !== pool.currency)
+        throw new AppError(400, `「${key.name}」按 ${key.currency} 记账，额度池是 ${pool.currency}`);
+    }
+    for (const key of rows) {
+      if (key.pool_id === pool.id && !wanted.has(key.id)) setKeyPool(key, null, actor);
+      else if (wanted.has(key.id)) setKeyPool(key, pool.id, actor);
+    }
+  }
+  function deletePool(pool: PoolRow, actor: string, note: string): void {
+    for (const key of keyRows().filter((k) => k.pool_id === pool.id)) setKeyPool(key, null, actor, note);
+    db.prepare('DELETE FROM quota_pools WHERE id=?').run(pool.id);
+  }
+  api.post('/admin/pools', (req, res) => {
+    const input = poolInput.parse(req.body);
+    const owner = getOwner(input.ownerId);
+    const id = randomUUID();
+    const limits = { budget: money(input.budget), threshold: money(input.alertThreshold) };
+    const actor = req.currentUser!.username;
+    transaction(() => {
+      db.prepare(
+        'INSERT INTO quota_pools (id,owner_id,name,currency,budget,alert_threshold,created_at) VALUES (?,?,?,?,?,?,?)',
+      ).run(
+        id,
+        owner.id,
+        input.name,
+        input.currency,
+        limits.budget,
+        limits.threshold,
+        new Date().toISOString(),
+      );
+      recordPoolBudget({ id, name: input.name }, actor, null, limits, input.budgetNote);
+      setPoolKeys(getPool(id), input.keyIds, actor);
+    });
+    audit(actor, 'create_pool', `${owner.display_name} · ${input.name}`);
+    res.status(201).json(publicPools([getPool(id)])[0]);
+  });
+  api.patch('/admin/pools/:id', (req, res) => {
+    const pool = getPool(req.params.id as string);
+    const input = poolInput.partial().parse(req.body);
+    if (input.ownerId && input.ownerId !== pool.owner_id) throw new AppError(400, '额度池不能更换归属人');
+    const actor = req.currentUser!.username;
+    const currency = input.currency ?? pool.currency;
+    if (
+      currency !== pool.currency &&
+      !input.keyIds &&
+      db.prepare('SELECT id FROM api_keys WHERE pool_id=? LIMIT 1').get(pool.id)
+    )
+      throw new AppError(400, '额度池里还有 Key，不能更换币种');
+    const limits = {
+      budget: input.budget === undefined ? pool.budget : money(input.budget),
+      threshold: input.alertThreshold === undefined ? pool.alert_threshold : money(input.alertThreshold),
+    };
+    const name = input.name ?? pool.name;
+    transaction(() => {
+      db.prepare(
+        'UPDATE quota_pools SET name=?,currency=?,budget=?,alert_threshold=?,last_alert_at=NULL WHERE id=?',
+      ).run(name, currency, limits.budget, limits.threshold, pool.id);
+      recordPoolBudget(
+        { id: pool.id, name },
+        actor,
+        { budget: pool.budget, threshold: pool.alert_threshold },
+        limits,
+        input.budgetNote,
+      );
+      if (input.keyIds) setPoolKeys(getPool(pool.id), input.keyIds, actor);
+    });
+    audit(actor, 'update_pool', `${pool.owner_name} · ${name}`);
+    res.json(publicPools([getPool(pool.id)])[0]);
+  });
+  api.delete('/admin/pools/:id', (req, res) => {
+    const pool = getPool(req.params.id as string);
+    transaction(() => deletePool(pool, req.currentUser!.username, '额度池已删除'));
+    audit(req.currentUser!.username, 'delete_pool', `${pool.owner_name} · ${pool.name}`);
+    res.json({ ok: true });
   });
   api.post('/admin/keys', (req, res) => {
     const input = keyInput.parse(req.body);
     getAccount(input.accountId);
     if (isSyncing(input.accountId)) throw new AppError(409, '请等待账号同步结束后添加 key');
     verifyOwner(input.ownerId);
+    if (input.poolId) verifyPool(input.poolId, input.ownerId || null, getAccount(input.accountId).currency);
     const id = randomUUID();
     const bound = boundKey(input);
     const limits = { budget: money(input.budget), threshold: money(input.alertThreshold ?? 10) };
@@ -828,6 +1034,7 @@ export function createApp() {
         new Date().toISOString(),
       );
       recordBudgetChange(id, req.currentUser!.username, null, limits, input.budgetNote);
+      if (input.poolId) setKeyPool(getKey(id), input.poolId, req.currentUser!.username);
     });
     audit(req.currentUser!.username, 'create_key', input.name);
     res.status(201).json(publicKeys([getKey(id)])[0]);
@@ -851,6 +1058,12 @@ export function createApp() {
       budget: input.budget === undefined ? key.budget : money(input.budget),
       threshold: input.alertThreshold === undefined ? key.alert_threshold : money(input.alertThreshold),
     };
+    const ownerId = input.ownerId === undefined ? key.owner_id : input.ownerId || null;
+    // A new owner takes the key out of its pool unless the request names a pool of the new owner.
+    const poolId =
+      input.poolId !== undefined ? input.poolId || null : ownerId === key.owner_id ? key.pool_id : null;
+    if (poolId && (poolId !== key.pool_id || ownerId !== key.owner_id))
+      verifyPool(poolId, ownerId, key.currency);
     transaction(() => {
       db.prepare(
         'UPDATE api_keys SET name=?,official_key_name=?,key_hash=?,masked_key=?,owner_id=?,budget=?,enabled=?,alert_threshold=?,last_alert_at=NULL WHERE id=?',
@@ -859,7 +1072,7 @@ export function createApp() {
         input.officialKeyName ?? key.official_key_name,
         bound?.hash ?? key.key_hash,
         bound?.masked ?? key.masked_key,
-        input.ownerId === undefined ? key.owner_id : input.ownerId,
+        ownerId,
         limits.budget,
         input.enabled === undefined ? key.enabled : Number(input.enabled),
         limits.threshold,
@@ -872,6 +1085,25 @@ export function createApp() {
         limits,
         input.budgetNote,
       );
+      setKeyPool(
+        getKey(key.id),
+        poolId,
+        req.currentUser!.username,
+        ownerId !== key.owner_id && !poolId ? '更换归属人' : '',
+      );
+      // Joining with its budget: the pool grows by what the key had, so the total stays the same.
+      if (input.addBudgetToPool && poolId && poolId !== key.pool_id && limits.budget > 0) {
+        const pool = getPool(poolId);
+        const budget = pool.budget + limits.budget;
+        db.prepare('UPDATE quota_pools SET budget=?,last_alert_at=NULL WHERE id=?').run(budget, pool.id);
+        recordPoolBudget(
+          pool,
+          req.currentUser!.username,
+          { budget: pool.budget, threshold: pool.alert_threshold },
+          { budget, threshold: pool.alert_threshold },
+          `「${input.name ?? key.name}」加入，并入它原有的预算 ${amount(limits.budget)} ${key.currency}`,
+        );
+      }
       if (input.officialKeyName && input.officialKeyName !== key.official_key_name) {
         db.prepare('DELETE FROM usage_daily WHERE key_id=?').run(key.id);
         db.prepare('DELETE FROM usage_model_daily WHERE key_id=?').run(key.id);
@@ -884,7 +1116,10 @@ export function createApp() {
   api.delete('/admin/keys/:id', (req, res) => {
     const key = getKey(req.params.id as string);
     if (isSyncing(key.account_id)) throw new AppError(409, '请等待账号同步结束');
-    db.prepare('DELETE FROM api_keys WHERE id=?').run(key.id);
+    transaction(() => {
+      setKeyPool(key, null, req.currentUser!.username, 'Key 已删除');
+      db.prepare('DELETE FROM api_keys WHERE id=?').run(key.id);
+    });
     audit(req.currentUser!.username, 'delete_key', key.name);
     res.json({ ok: true });
   });
@@ -918,6 +1153,8 @@ export function createApp() {
   api.delete('/admin/users/:id', (req, res) => {
     const user = getOwner(req.params.id as string);
     transaction(() => {
+      for (const pool of poolRows().filter((p) => p.owner_id === user.id))
+        deletePool(pool, req.currentUser!.username, '归属人已删除');
       db.prepare('UPDATE api_keys SET owner_id=NULL WHERE owner_id=?').run(user.id);
       db.prepare('DELETE FROM users WHERE id=?').run(user.id);
     });

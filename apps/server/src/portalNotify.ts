@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { db, transaction } from './db.js';
-import { addDays, dateInZone, getKey } from './queries.js';
+import { addDays, dateInZone, getKey, limitOf } from './queries.js';
 import { AppError, amount, decrypt, encrypt, money } from './security.js';
 import {
   buildCard,
@@ -242,7 +242,10 @@ export async function testNotifier(keyIds: string[]): Promise<void> {
 }
 
 let checking = false;
-/** Low-balance alerts for portal configs: synced keys with a budget at or under the user's threshold. */
+/**
+ * Low-balance alerts for portal configs: synced keys with a budget (their pool's when in one) at or
+ * under the user's threshold. Keys of one pool in the same chat make one entry.
+ */
 export async function checkPortalAlerts(): Promise<void> {
   if (checking) return;
   checking = true;
@@ -250,33 +253,38 @@ export async function checkPortalAlerts(): Promise<void> {
     const rows = db
       .prepare(
         `SELECT n.* FROM key_notifiers n JOIN api_keys k ON k.id=n.key_id
-         WHERE n.alert_enabled=1 AND k.last_sync_at IS NOT NULL AND k.budget>0`,
+         WHERE n.alert_enabled=1 AND k.last_sync_at IS NOT NULL`,
       )
       .all() as unknown as NotifierRow[];
     const due = rows.filter((row) => {
-      const key = getKey(row.key_id);
+      const limit = limitOf(getKey(row.key_id));
       return (
-        key.budget - key.used <= row.alert_threshold &&
+        limit.budget > 0 &&
+        limit.remaining <= row.alert_threshold &&
         (!row.last_alert_at || Date.now() - Date.parse(row.last_alert_at) > 24 * 3600000)
       );
     });
     for (const group of groupByTarget(due)) {
       const link = pageUrl('portal');
+      const seenPools = new Set<string>();
+      const entries = group.rows
+        .map((row) => ({ row, key: getKey(row.key_id) }))
+        .filter(({ key }) => !key.pool_id || (!seenPools.has(key.pool_id) && !!seenPools.add(key.pool_id)));
       const spec: CardSpec = {
-        title: `⚠️ 余额预警 · ${group.rows.length} 个 Key 低于预警线`,
+        title: `⚠️ 余额预警 · ${entries.length} ${seenPools.size ? '项额度' : '个 Key'}低于预警线`,
         template: 'red',
         intro: '你的 Key 剩余额度已低于设定的预警线，请注意用量或联系管理员追加预算。',
-        items: group.rows.map((row) => {
-          const key = getKey(row.key_id);
+        items: entries.map(({ row, key }) => {
+          const limit = limitOf(key);
           return {
-            title: key.name,
-            subtitle: key.masked_key,
+            title: key.pool_id ? `额度池「${key.pool_name}」` : key.name,
+            subtitle: key.pool_id ? `${key.masked_key} 等 ${key.pool_keys} 个 Key 共享` : key.masked_key,
             fields: [
               {
                 label: '剩余额度',
                 value: remainingText(
-                  amount(key.budget - key.used),
-                  amount(key.budget),
+                  amount(limit.remaining),
+                  amount(limit.budget),
                   key.currency,
                   amount(row.alert_threshold),
                 ),
@@ -284,9 +292,9 @@ export async function checkPortalAlerts(): Promise<void> {
               { label: '预警线', value: cardMoney(amount(row.alert_threshold), key.currency) },
               {
                 label: '已用 / 预算',
-                value: `${cardMoney(amount(key.used), key.currency)} / ${cardMoney(amount(key.budget), key.currency)}`,
+                value: `${cardMoney(amount(limit.used), key.currency)} / ${cardMoney(amount(limit.budget), key.currency)}`,
               },
-              { label: '预算使用', value: usageBar(key.used, key.budget) },
+              { label: '预算使用', value: usageBar(limit.used, limit.budget) },
             ],
           };
         }),
@@ -355,22 +363,27 @@ export async function portalDailyTick(now = new Date()): Promise<void> {
         })),
         { label: '请求次数', value: `**${count(days.reduce((n, d) => n + d.day.requests, 0))}**` },
       ],
-      items: days.map(({ key, day, late }) => ({
-        title: key.name,
-        subtitle: key.masked_key,
-        fields: [
-          {
-            label: '昨日消费',
-            value: `**${cardMoney(amount(day.cost), key.currency)}**${late ? ` ${color('待更新', 'grey')}` : ''}`,
-          },
-          { label: '请求次数', value: count(day.requests) },
-          {
-            label: '剩余额度',
-            value: remainingText(amount(key.budget - key.used), amount(key.budget), key.currency),
-          },
-          { label: '预算使用', value: usageBar(key.used, key.budget) },
-        ],
-      })),
+      items: days.map(({ key, day, late }) => {
+        const limit = limitOf(key);
+        return {
+          title: key.name,
+          subtitle: key.pool_id
+            ? `${key.masked_key} · 共享额度池「${key.pool_name}」（${key.pool_keys} 个 Key）`
+            : key.masked_key,
+          fields: [
+            {
+              label: '昨日消费',
+              value: `**${cardMoney(amount(day.cost), key.currency)}**${late ? ` ${color('待更新', 'grey')}` : ''}`,
+            },
+            { label: '请求次数', value: count(day.requests) },
+            {
+              label: key.pool_id ? '额度池剩余' : '剩余额度',
+              value: remainingText(amount(limit.remaining), amount(limit.budget), key.currency),
+            },
+            { label: '预算使用', value: usageBar(limit.used, limit.budget) },
+          ],
+        };
+      }),
       notes: [
         '统计口径：北京时间昨日，按官方同步数据。剩余额度是团队内部预算，不是官方钱包余额。',
         ...(pending ? [`⚠️ ${pending} 个 Key 尚未完成该日同步，金额为当前已记录值。`] : []),

@@ -2,7 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import type { FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Bell, CircleAlert, Eye, EyeOff, KeyRound, Plus, RefreshCw, ShieldCheck, Trash2 } from 'lucide-react';
-import { keyFingerprint, officialKeyMask } from '@ds-balance/shared';
+import { budgetUnits, keyFingerprint, officialKeyMask } from '@ds-balance/shared';
 import type {
   FeishuChat,
   PortalKey,
@@ -291,9 +291,11 @@ function Report({
     data?.usage?.currency && data.usage.currency !== 'MIXED' ? data.usage.currency : currencies[0] || 'CNY';
   const inCurrency = data?.keys.filter((k) => k.currency === activeCurrency) ?? [];
   const scoped = keyId ? inCurrency.filter((k) => k.id === keyId) : inCurrency;
-  const budget = scoped.reduce((sum, k) => sum + k.budget, 0);
-  const remaining = scoped.reduce((sum, k) => sum + k.remaining, 0);
-  const pooled = combineForecasts(scoped, todayCn());
+  // Keys of one pool share its budget: count it once.
+  const units = budgetUnits(scoped);
+  const budget = units.reduce((sum, k) => sum + k.budget, 0);
+  const remaining = units.reduce((sum, k) => sum + k.remaining, 0);
+  const pooled = combineForecasts(units, todayCn());
   const lastSync = scoped
     .map((k) => k.lastSyncAt)
     .filter((s): s is string => !!s)
@@ -617,41 +619,54 @@ function Report({
                 <div className="panel-heading">
                   <h2>Key 额度</h2>
                   <span className="muted small">
-                    {activeCurrency} · {scoped.length} 个
+                    {activeCurrency} · {units.length} 项
                   </span>
                 </div>
-                {scoped.map((k) => (
-                  <div className="key-overview" key={k.id}>
-                    <div className="row-between">
-                      <strong>{k.name}</strong>
-                      <span>
-                        {k.budget > 0 ? (
-                          <>
-                            {money(k.remaining, k.currency)} <small>剩余</small>
-                          </>
-                        ) : (
-                          <>
-                            {money(k.used, k.currency)} <small>已用</small>
-                          </>
-                        )}
-                      </span>
+                {units.map((k) => {
+                  const members = k.pool ? scoped.filter((m) => m.pool?.id === k.pool!.id) : [k];
+                  const others = k.pool ? k.pool.keyCount - members.length : 0;
+                  return (
+                    <div className="key-overview" key={k.pool?.id ?? k.id}>
+                      <div className="row-between">
+                        <strong>{k.pool ? `额度池「${k.pool.name}」` : k.name}</strong>
+                        <span>
+                          {k.budget > 0 ? (
+                            <>
+                              {money(k.remaining, k.currency)} <small>剩余</small>
+                            </>
+                          ) : (
+                            <>
+                              {money(k.used, k.currency)} <small>已用</small>
+                            </>
+                          )}
+                        </span>
+                      </div>
+                      <Progress used={k.used} budget={k.budget} />
+                      <div className="row-between muted small">
+                        <span>
+                          {k.pool ? (others > 0 ? `与其他 ${others} 个 Key 共用` : '共用额度') : k.maskedKey}
+                        </span>
+                        <span>
+                          {k.budget > 0
+                            ? `已用 ${money(k.used, k.currency)} / ${money(k.budget, k.currency)}`
+                            : '未分配预算'}
+                        </span>
+                      </div>
+                      <ForecastLine forecast={k.forecast} currency={k.currency} />
+                      {k.pool && (
+                        <div className="muted small pool-members">
+                          {members
+                            .map((m) => `${m.name}（${m.maskedKey}）已用 ${money(m.keyUsed, m.currency)}`)
+                            .join(' · ')}
+                        </div>
+                      )}
+                      <div className="muted small">
+                        自 {k.trackingFrom} 起记账 · 最近同步：
+                        {k.lastSyncAt ? dateTime(k.lastSyncAt) : '未同步'}
+                      </div>
                     </div>
-                    <Progress used={k.used} budget={k.budget} />
-                    <div className="row-between muted small">
-                      <span>{k.maskedKey}</span>
-                      <span>
-                        {k.budget > 0
-                          ? `已用 ${money(k.used, k.currency)} / ${money(k.budget, k.currency)}`
-                          : '未分配预算'}
-                      </span>
-                    </div>
-                    <ForecastLine forecast={k.forecast} currency={k.currency} />
-                    <div className="muted small">
-                      自 {k.trackingFrom} 起记账 · 最近同步：
-                      {k.lastSyncAt ? dateTime(k.lastSyncAt) : '未同步'}
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </section>
               <FeishuPanel keyHashes={hashes} found={data.keys} />
             </>
@@ -872,7 +887,10 @@ function FeishuPanel({ keyHashes, found }: { keyHashes: string[]; found: PortalK
           <label className="switch-row">
             <span>
               <strong>低余额告警</strong>
-              <small>Key 剩余额度低于阈值时提醒，同一 Key 24 小时内最多一次；未分配预算的 Key 不提醒</small>
+              <small>
+                Key 剩余额度低于阈值时提醒，同一 Key 24 小时内最多一次；未分配预算的 Key 不提醒
+                {found.some((k) => k.pool) && '；共用额度池的 Key 按池的剩余额度提醒'}
+              </small>
             </span>
             <input type="checkbox" name="alertEnabled" defaultChecked={config?.alertEnabled ?? true} />
           </label>
