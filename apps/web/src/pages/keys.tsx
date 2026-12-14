@@ -1,7 +1,7 @@
 /** Key 与预算: register keys, assign budgets, owners and alert thresholds. */
 import { useState } from 'react';
 import type { FormEvent } from 'react';
-import { History, KeyRound, Pencil, Plus, Search, ShieldCheck, Trash2 } from 'lucide-react';
+import { History, KeyRound, Pencil, Plus, Search, ShieldCheck, Trash2, Users } from 'lucide-react';
 import type { Account, ApiKey, BudgetChange, OfficialKey, QuotaPool, User } from '@ds-balance/shared';
 import { api, dateTime, money, number } from '../api';
 import { Empty, ErrorBox, Loading, Modal, useApp } from '../ui';
@@ -116,10 +116,11 @@ export function KeysPage() {
                     <td className="budget-cell">
                       {k.pool && (
                         <span
-                          className="pill pool-pill"
-                          title={`与另外 ${k.pool.keyCount - 1} 个 Key 共用额度池`}
+                          className="pool-tag"
+                          title={`与另外 ${k.pool.keyCount - 1} 个 Key 共用额度池「${k.pool.name}」`}
                         >
-                          共享 · {k.pool.name}
+                          <Users size={12} aria-hidden="true" />
+                          <span>共享 · {k.pool.name}</span>
                         </span>
                       )}
                       <strong>

@@ -3260,11 +3260,29 @@ label.portal-remember {
   background: transparent;
 }
 /* 额度池 */
-.pool-pill {
-  margin-bottom: 6px;
+.pool-tag {
+  display: flex;
+  width: fit-content;
+  max-width: 100%;
+  align-items: center;
+  gap: 5px;
+  margin: 0 0 9px;
+  padding: 4px 10px 4px 8px;
+  border: 1px solid color-mix(in srgb, var(--primary) 22%, transparent);
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-text);
+  font-size: 10px;
+  line-height: 1.3;
+  white-space: nowrap;
 }
-.budget-cell .pool-pill {
-  display: table;
+.pool-tag span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.pool-tag svg {
+  flex: none;
 }
 .budget-cell small.block {
   display: block;
