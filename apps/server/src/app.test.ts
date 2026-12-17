@@ -1202,6 +1202,14 @@ test('keys carry a spending forecast, usage a previous period, and budget change
     exhaustDate: addDays(today, 36),
   });
 
+  // Less than a day's pace left is not "used up": 0 stays reserved for an exhausted budget.
+  db.prepare('UPDATE api_keys SET budget=? WHERE id=?').run(28_500_000, keyId);
+  const nearlyOut = await adminKey(keyId);
+  assert.equal(nearlyOut.remaining, 1.5);
+  assert.equal(nearlyOut.forecast.daysLeft, 1);
+  assert.equal(nearlyOut.forecast.exhaustDate, addDays(today, 1));
+  db.prepare('UPDATE api_keys SET budget=? WHERE id=?').run(100_000_000, keyId);
+
   const week = (
     await admin
       .get(`/api/usage?from=${addDays(today, -6)}&to=${today}&keyId=${keyId}&currency=CNY`)

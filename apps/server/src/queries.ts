@@ -101,7 +101,7 @@ function paces(keyIds: string[], today: string): Map<string, { average: number; 
   return result;
 }
 function forecastOf(remaining: number, average: number, days: number, today: string): KeyForecast {
-  const daysLeft = remaining <= 0 ? 0 : average > 0 ? Math.floor(remaining / average) : null;
+  const daysLeft = remaining <= 0 ? 0 : average > 0 ? Math.max(1, Math.floor(remaining / average)) : null;
   return {
     dailyAverage: amount(Math.round(average)),
     days,

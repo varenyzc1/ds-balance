@@ -38,7 +38,7 @@ export interface KeyForecast {
   dailyAverage: number;
   /** Complete days the average covers; 0 when accounting started today. */
   days: number;
-  /** 0 when the budget is already used up; null when there was no spending to extrapolate. */
+  /** 0 only when the budget is already used up (at least 1 while any is left, even under a day's pace); null when there was no spending to extrapolate. */
   daysLeft: number | null;
   /** YYYY-MM-DD (Beijing) the budget runs out at this pace; null with daysLeft null or 0. */
   exhaustDate: string | null;

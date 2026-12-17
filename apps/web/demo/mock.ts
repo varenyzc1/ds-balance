@@ -484,7 +484,7 @@ function pace(key: KeyRow): { average: number; days: number } {
   return { average: days ? sum / days : 0, days };
 }
 function forecastOf(remaining: number, average: number, days: number): KeyForecast {
-  const daysLeft = remaining <= 0 ? 0 : average > 0 ? Math.floor(remaining / average) : null;
+  const daysLeft = remaining <= 0 ? 0 : average > 0 ? Math.max(1, Math.floor(remaining / average)) : null;
   return {
     dailyAverage: r6(average),
     days,

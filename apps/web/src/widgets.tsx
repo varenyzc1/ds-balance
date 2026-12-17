@@ -178,7 +178,7 @@ export function combineForecasts(
   const remaining = running.reduce((n, k) => n + k.remaining, 0);
   const dailyAverage = running.reduce((n, k) => n + k.forecast!.dailyAverage, 0);
   const days = Math.max(...running.map((k) => k.forecast!.days));
-  const daysLeft = dailyAverage > 0 ? Math.floor(remaining / dailyAverage) : null;
+  const daysLeft = dailyAverage > 0 ? Math.max(1, Math.floor(remaining / dailyAverage)) : null;
   const exhaust = daysLeft ? new Date(Date.parse(`${today}T00:00:00Z`) + daysLeft * 86_400_000) : null;
   return {
     forecast: { dailyAverage, days, daysLeft, exhaustDate: exhaust?.toISOString().slice(0, 10) ?? null },
